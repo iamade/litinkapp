@@ -1,5 +1,5 @@
 import React from 'react';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import '@testing-library/jest-dom';
 import CharacterCard from '../CharacterCard';
 
@@ -35,6 +35,28 @@ describe('CharacterCard - Add Archetype Modal', () => {
     vi.clearAllMocks();
   });
 
+  test('associates archetype labels with each mounted card instance', () => {
+    // Identical character IDs can appear in separate mounted views.
+    render(<><CharacterCard {...mockProps} /><CharacterCard {...mockProps} /></>);
+    screen.getAllByRole('button', { name: /^edit$/i }).forEach(button => fireEvent.click(button));
+    screen.getAllByRole('button', { name: /^add$/i }).forEach(button => fireEvent.click(button));
+
+    const dialogs = screen.getAllByRole('dialog', { name: 'Add Archetype' });
+    expect(dialogs).toHaveLength(2);
+    const inputs = dialogs.map(dialog => within(dialog).getByLabelText(/enter archetype name/i));
+    expect(inputs[0].id).not.toBe(inputs[1].id);
+    inputs.forEach((input, index) => {
+      expect(input.id).not.toBe('');
+      expect(dialogs[index]).toContainElement(input);
+      const label = dialogs[index].querySelector('label');
+      expect(label).toHaveAttribute('for', input.id);
+      expect((label as HTMLLabelElement).control).toBe(input);
+    });
+    fireEvent.change(inputs[1], { target: { value: 'Second card archetype' } });
+    expect(inputs[0]).toHaveValue('');
+    expect(inputs[1]).toHaveValue('Second card archetype');
+  });
+
   test('renders character card with archetypes section when editing', () => {
     render(<CharacterCard {...mockProps} />);
     
@@ -62,7 +84,7 @@ describe('CharacterCard - Add Archetype Modal', () => {
     expect(screen.getByText('Add Archetype')).toBeInTheDocument();
     expect(screen.getByLabelText(/enter archetype name/i)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /create/i })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /cancel/i })).toBeInTheDocument();
+    expect(within(screen.getByRole('dialog', { name: 'Add Archetype' })).getByRole('button', { name: /^cancel$/i })).toBeInTheDocument();
   });
 
   test('adds archetype when entering valid name and clicking Create', async () => {
@@ -156,7 +178,7 @@ describe('CharacterCard - Add Archetype Modal', () => {
     fireEvent.change(input, { target: { value: 'Warrior' } });
     
     // Click Cancel
-    const cancelButton = screen.getByRole('button', { name: /cancel/i });
+    const cancelButton = within(screen.getByRole('dialog', { name: 'Add Archetype' })).getByRole('button', { name: /^cancel$/i });
     fireEvent.click(cancelButton);
     
     // Modal should close and archetype not added

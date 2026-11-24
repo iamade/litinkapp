@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useId } from 'react';
 import {
   Image as ImageIcon,
   Wand2,
@@ -79,6 +79,8 @@ const CharacterCard: React.FC<CharacterCardProps> = ({
   onDeleteImage,
   onSetDefaultImage
 }) => {
+  const archetypeInputId = useId();
+  const archetypeDialogTitleId = `${archetypeInputId}-title`;
   const [isEditing, setIsEditing] = useState(false);
   const [editedCharacter, setEditedCharacter] = useState<Partial<Character>>({});
   const [isSaving, setIsSaving] = useState(false);
@@ -831,11 +833,14 @@ const CharacterCard: React.FC<CharacterCardProps> = ({
           onClick={handleCancelAddArchetype}
         >
           <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby={archetypeDialogTitleId}
             className="bg-white dark:bg-gray-800 rounded-2xl max-w-md w-full p-6 shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between mb-4">
-              <h3 className="text-xl font-bold text-gray-900 dark:text-white">Add Archetype</h3>
+              <h3 id={archetypeDialogTitleId} className="text-xl font-bold text-gray-900 dark:text-white">Add Archetype</h3>
               <button
                 onClick={handleCancelAddArchetype}
                 className="text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 text-2xl font-bold"
@@ -845,10 +850,11 @@ const CharacterCard: React.FC<CharacterCardProps> = ({
             </div>
 
             <div className="mb-4">
-              <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
+              <label htmlFor={archetypeInputId} className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
                 Enter archetype name:
               </label>
               <input
+                id={archetypeInputId}
                 ref={archetypeInputRef}
                 type="text"
                 value={newArchetypeName}
