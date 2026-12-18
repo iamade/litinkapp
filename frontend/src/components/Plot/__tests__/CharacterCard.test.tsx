@@ -208,7 +208,7 @@ describe('CharacterCard - Add Archetype Modal', () => {
     await waitFor(() => {
       expect(screen.queryByText('Add Archetype')).not.toBeInTheDocument();
     });
-    expect(screen.getByText('Mentor')).toBeInTheDocument();
+    expect(within(screen.getByText('Archetypes').parentElement as HTMLElement).getByText('Mentor')).toBeInTheDocument();
   });
 
   test('closes modal when pressing Escape key', async () => {
