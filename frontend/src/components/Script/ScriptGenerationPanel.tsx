@@ -236,7 +236,7 @@ const ScriptGenerationPanel: React.FC<ScriptGenerationPanelProps> = ({
   // and committed without token scaling. The previous estimateScriptCredits() call
   // returned the book-pipeline per-1k-token rate (3), which has no charge path for this
   // endpoint, so the UI over-stated the price by one credit.
-  const scriptCreditCost = CREDIT_COSTS.SCRIPT;
+  const scriptCreditCost: number = CREDIT_COSTS.SCRIPT;
   const hasScriptCredits = creditBalance >= scriptCreditCost;
 
   // KAN-331: Auto-link script character pills to Plot Overview characters on exact name match.
