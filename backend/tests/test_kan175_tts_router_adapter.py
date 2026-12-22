@@ -1,3 +1,15 @@
+import os
+import sys
+
+# KAN-488 bare-env guard: import-time engine and settings singletons in app.core
+# read DATABASE_URL/STRIPE_SECRET_KEY/MAIL_FROM at import, so a bare environment
+# crashes collection before any test runs. Guard must precede app.* imports
+# (established repo pattern, cf. test_kan473/kan331/kan483).
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+os.environ.setdefault("DATABASE_URL", "sqlite+aiosqlite:///:memory:")
+os.environ.setdefault("STRIPE_SECRET_KEY", "sk_test_kan488_guard")
+os.environ.setdefault("MAIL_FROM", "qa@example.com")
+
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from uuid import uuid4
