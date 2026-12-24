@@ -1,0 +1,51 @@
+name: Frontend PR checks
+
+on:
+  pull_request:
+    branches: [dev_branch]
+
+permissions:
+  contents: read
+
+jobs:
+  frontend:
+    name: Frontend
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "20" # matches frontend/Dockerfile
+          package-manager-cache: false
+
+      - name: Install dependencies
+        id: install
+        working-directory: frontend
+        run: npm ci --no-audit --no-fund
+
+      # Every check runs once the install succeeds, even after another check
+      # fails. Any failed step still fails the job.
+      - name: ESLint
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: python3 .github/ci/ci_gate.py eslint
+
+      - name: Typecheck app
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: python3 .github/ci/ci_gate.py tsc-app
+
+      - name: Typecheck Vite config
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: python3 .github/ci/ci_gate.py tsc-node
+
+      - name: Unit tests
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: python3 .github/ci/ci_gate.py vitest
+
+      - name: Build
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        working-directory: frontend
+        run: ./node_modules/.bin/vite build

@@ -1,0 +1,14 @@
+{
+ "check": "vitest",
+ "runtime": "Node v20.20.2",
+ "checked": 97,
+ "entries": {
+  "frontend/src/components/Plot/__tests__/CharacterCard.test.tsx | CharacterCard - Add Archetype Modal > adds archetype when entering valid name and clicking Create": 1,
+  "frontend/src/components/Plot/__tests__/CharacterCard.test.tsx | CharacterCard - Add Archetype Modal > calls onUpdate with new archetype when saving character": 1,
+  "frontend/src/components/Plot/__tests__/CharacterCard.test.tsx | CharacterCard - Add Archetype Modal > closes modal when clicking Cancel button": 1,
+  "frontend/src/components/Plot/__tests__/CharacterCard.test.tsx | CharacterCard - Add Archetype Modal > closes modal when pressing Escape key": 1,
+  "frontend/src/components/Plot/__tests__/CharacterCard.test.tsx | CharacterCard - Add Archetype Modal > opens modal when clicking Add button in archetypes section": 1,
+  "frontend/src/components/Plot/__tests__/CharacterCard.test.tsx | CharacterCard - Add Archetype Modal > shows error when trying to add duplicate archetype": 1,
+  "frontend/src/components/Plot/__tests__/CharacterCard.test.tsx | CharacterCard - Add Archetype Modal > submits form when pressing Enter key": 1
+ }
+}

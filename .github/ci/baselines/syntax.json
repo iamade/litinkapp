@@ -1,0 +1,8 @@
+{
+ "check": "syntax",
+ "runtime": "Python 3.13.13",
+ "checked": 330,
+ "entries": {
+  "backend/app/user_profile/utils.py | IndentationError | expected an indented block after class definition on line N": 1
+ }
+}

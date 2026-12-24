@@ -1,0 +1,21 @@
+{
+ "check": "pytest",
+ "runtime": "Python 3.13.13",
+ "checked": 652,
+ "entries": {
+  "backend/tests/test_kan379_prompt_isolation.py::TestCreateSafeOpenAIMessages::test_create_safe_openai_messages_isolates_user_content": 1,
+  "backend/tests/test_kan379_prompt_isolation.py::TestCreateSafeOpenAIMessages::test_create_safe_openai_messages_truncates_inside_channel": 1,
+  "backend/tests/test_kan385_386_oauth_csrf_state.py::test_login_generates_random_state": 1,
+  "backend/tests/test_kan415_redis_oauth_state.py::test_redis_outage_fails_closed_and_login_still_redirects": 1,
+  "backend/tests/test_kan440_444_445_persisted_bookview_evidence.py::TestKan440PdfFrontBackMatterPreservation::test_orwell_pdf_back_matter_preserved": 1,
+  "backend/tests/test_kan440_444_445_persisted_bookview_evidence.py::TestKan440PdfFrontBackMatterPreservation::test_orwell_pdf_front_matter_preserved": 1,
+  "backend/tests/test_kan440_444_445_persisted_bookview_evidence.py::TestKan440PdfFrontBackMatterPreservation::test_orwell_pdf_page_numbers_not_chapters": 1,
+  "backend/tests/test_kan440_444_445_persisted_bookview_evidence.py::TestKan444SectionedPdfHierarchyPersistence::test_frank_a5_pdf_persisted_entries_have_section_keys": 1,
+  "backend/tests/test_kan440_444_445_persisted_bookview_evidence.py::TestKan444SectionedPdfHierarchyPersistence::test_orwell_pdf_persisted_entries_have_section_keys": 1,
+  "backend/tests/test_kan462_subscriptions_backend.py::test_checkout_endpoint_returns_400_on_invalid_price": 1,
+  "backend/tests/test_kan462_subscriptions_backend.py::test_checkout_service_maps_invalid_price_to_value_error": 1,
+  "backend/tests/test_oauth_cookie_redirect_unit.py::test_google_callback_unknown_email_redirects_to_register_without_creating_account_or_cookies": 1,
+  "backend/tests/test_oauth_cookie_redirect_unit.py::test_oauth_callback_redirect_preserves_auth_cookies": 1,
+  "backend/tests/test_oauth_synthetic_callback_runtime.py::TestOAuthSyntheticCallbackRuntime::test_oauth_callback_unknown_google_accounts_redirect_to_register": 1
+ }
+}

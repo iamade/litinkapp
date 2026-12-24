@@ -1,0 +1,71 @@
+name: Backend PR checks
+
+on:
+  pull_request:
+    branches: [dev_branch]
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: Backend
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      # Dummy values only: the app needs them to import, nothing connects.
+      PYTHONPATH: .
+      DATABASE_URL: postgresql+asyncpg://u:p@localhost:5432/db
+      ENVIRONMENT: development
+      MAIL_FROM: lctest@example.com
+      STRIPE_SECRET_KEY: sk_test-dummy
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Production uses 3.13.1, which has no setup-python build for Ubuntu 26.04
+      # (ubuntu-latest). 3.13.13 is the closest version that does.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: python
+        with:
+          python-version: "3.13.13"
+
+      # numpy and aiohttp have no wheels for Python 3.13, so they are compiled.
+      - name: Install dependencies
+        id: install
+        run: |
+          python -m pip install --no-cache-dir -r backend/requirements.txt
+          python -m pip install --no-cache-dir --no-deps mypy==1.18.2
+          python -m pip check
+
+      # Every check runs even after another check fails. Any failed step still
+      # fails the job.
+      - name: Gate script tests
+        if: ${{ !cancelled() && steps.python.outcome == 'success' }}
+        run: python -m unittest discover -s .github/ci
+
+      - name: Syntax
+        if: ${{ !cancelled() && steps.python.outcome == 'success' }}
+        run: python .github/ci/ci_gate.py syntax
+
+      - name: Flake8
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: python .github/ci/ci_gate.py flake8
+
+      - name: Black
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: python .github/ci/ci_gate.py black
+
+      - name: Mypy
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: python .github/ci/ci_gate.py mypy
+
+      - name: Import app
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        working-directory: backend
+        run: python -c "import app.main"
+
+      - name: Tests
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: python .github/ci/ci_gate.py pytest
