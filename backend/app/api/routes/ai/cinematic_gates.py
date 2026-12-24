@@ -24,9 +24,9 @@ from app.core.services.shot_diversity_service import ShotDiversityService
 from app.core.services.continuity_service import ContinuityService
 
 from .ownership import (
+    require_continuity_reference,
     require_diversity_report,
     require_line,
-    require_reference_not_foreign,
     require_segment_in_generation,
     require_sequence_unit,
     require_shots_in_generation,
@@ -413,7 +413,13 @@ async def create_continuity_reference(
     generation = await require_video_generation(session, vg_id, current_user)
     vg_id = str(generation.id)
     await require_shots_in_generation(session, request.shot_ids, generation.id)
-    await require_reference_not_foreign(session, request.reference_id, current_user)
+    await require_continuity_reference(
+        session,
+        request.reference_type,
+        request.reference_id,
+        generation,
+        current_user,
+    )
     try:
         result = await _continuity_service.create_reference(
             vg_id,

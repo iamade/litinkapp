@@ -269,10 +269,53 @@ async def require_shots_in_generation(
         raise _not_found()
 
 
-async def require_reference_not_foreign(
-    session: AsyncSession, reference_id: Any, user: User
+async def _character_scope(
+    session: AsyncSession, chapter_id: Optional[uuid.UUID], user: User
+) -> set:
+    """Return the Character.book_id values valid for a generation's chapter_id.
+
+    Character.book_id holds a book ID or, for project plots, a Project.id.
+    """
+    if chapter_id is None:
+        return set()
+    artifact_project_id = await _first(
+        session, Artifact.project_id, where=[Artifact.id == chapter_id]
+    )
+    project = await _first(
+        session,
+        Project.id,
+        Project.book_id,
+        where=[
+            Project.id.in_({chapter_id, artifact_project_id} - {None}),
+            Project.user_id == user.id,
+        ],
+    )
+    if project is not None:
+        return {project.id, project.book_id} - {None}
+    book_id = await _first(session, Chapter.book_id, where=[Chapter.id == chapter_id])
+    if book_id is None:
+        return set()
+    projects = await session.exec(
+        select(Project.id).where(
+            Project.book_id == book_id, Project.user_id == user.id
+        )
+    )
+    return {book_id, *projects.all()}
+
+
+async def require_continuity_reference(
+    session: AsyncSession,
+    reference_type: str,
+    reference_id: Any,
+    generation: Any,
+    user: User,
 ) -> None:
-    """Reject a reference to another account's character; allow free-form labels."""
+    """Check a reference_id that matches an existing character.
+
+    Another account's character is refused for every reference_type. For type
+    'character' it must also be in the scope of the generation's project or
+    book. Free-form labels and UUIDs matching no character are allowed.
+    """
     character_id = _as_uuid(reference_id)
     if character_id is None:
         return
@@ -280,7 +323,14 @@ async def require_reference_not_foreign(
         session,
         Character.id,
         Character.user_id,
+        Character.book_id,
         where=[Character.id == character_id],
     )
-    if character is not None and not _owns(character.user_id, user):
+    if character is None:
+        return
+    if not _owns(character.user_id, user):
+        raise _not_found()
+    if reference_type == "character" and character.book_id not in (
+        await _character_scope(session, generation.chapter_id, user)
+    ):
         raise _not_found()

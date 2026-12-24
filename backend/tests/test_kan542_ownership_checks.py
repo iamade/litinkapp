@@ -155,7 +155,8 @@ class World:
         ids.manifest = await self.seed(
             vm.DialogueManifest, project_id=ids.project,
             video_generation_id=ids.vg, content_hash=uuid.uuid4().hex)
-        ids.character = await self.seed(Character, user_id=user_id, name="Ada")
+        ids.character = await self.seed(
+            Character, user_id=user_id, book_id=ids.project, name="Ada")
         return ids
 
     async def generation(self, user_id, chapter_id):
@@ -517,15 +518,65 @@ async def test_line_and_continuity_shot_ids(world):
             await world.denied(*request)
 
 
-async def test_continuity_reference_id(world):
-    def request(reference):
-        return ("POST", f"{GATES}/{world.mine.vg}/continuity-references",
-                {"reference_type": "character", "reference_id": str(reference),
-                 "reference_data": {}})
+def _reference_request(vg, reference, reference_type="character"):
+    return ("POST", f"{GATES}/{vg}/continuity-references",
+            {"reference_type": reference_type, "reference_id": str(reference),
+             "reference_data": {}})
 
+
+async def _character(world, book_id, user=OWNER):
+    return await world.seed(Character, user_id=user, book_id=book_id, name="Bo")
+
+
+async def test_continuity_reference_id(world):
     for reference in ("ada", world.mine.character, uuid.uuid4()):
-        await world.allowed(*request(reference))
-    await world.denied(*request(world.theirs.character))
+        await world.allowed(*_reference_request(world.mine.vg, reference))
+    for reference_type in ("character", "world", "prop", "location"):
+        await world.denied(*_reference_request(
+            world.mine.vg, world.theirs.character, reference_type))
+
+
+@pytest.mark.parametrize("form", ["project", "artifact", "book chapter"])
+async def test_character_must_be_in_the_generations_scope(world, form):
+    book, other_book = uuid.uuid4(), uuid.uuid4()
+    project = await world.seed(Project, user_id=OWNER, title="p", book_id=book)
+    foreign_project = await world.seed(
+        Project, user_id=OTHER, title="p", book_id=book)
+    vg = await world.generation(OWNER, {
+        "project": project,
+        "artifact": await world.seed(Artifact, project_id=project),
+        "book chapter": await world.seed(Chapter, book_id=book),
+    }[form])
+
+    for book_id in (project, book):
+        character = await _character(world, book_id)
+        await world.allowed(*_reference_request(vg, character))
+
+    # The caller's own characters, but from elsewhere.
+    for book_id in (world.mine.project, other_book, foreign_project, None):
+        character = await _character(world, book_id)
+        await world.denied(*_reference_request(vg, character))
+        await world.allowed(*_reference_request(vg, character, "prop"))
+
+    # Another account's character stays refused even when its scope matches.
+    for book_id in (project, book):
+        character = await _character(world, book_id, user=OTHER)
+        for reference_type in ("character", "prop"):
+            await world.denied(*_reference_request(vg, character, reference_type))
+
+
+async def test_character_is_denied_when_the_scope_is_unresolvable(world):
+    foreign_artifact = await world.seed(
+        Artifact, project_id=world.theirs.project)
+    bookless = await world.seed(Chapter, book_id=None)
+    characters = [world.mine.character, await _character(world, None),
+                  await _character(world, world.theirs.project)]
+    for chapter in (None, uuid.uuid4(), world.theirs.project,
+                    foreign_artifact, bookless):
+        vg = await world.generation(OWNER, chapter)
+        for character in characters:
+            await world.denied(*_reference_request(vg, character))
+        await world.allowed(*_reference_request(vg, "ada"))
 
 
 # ---------------------------------------------------------------------------
