@@ -8,18 +8,36 @@ check with `baselines/<check>.json` and fails only on new problems.
 
 - A problem that is not in the baseline, or more copies of one that is.
 - Fewer collected tests than the baseline records (`vitest`, `pytest`).
+- A skipped test that is not in `known-skips.json` (`vitest`, `pytest`).
 - A result that cannot be trusted: a crash, an unexpected exit code, empty or
   unreadable output, nothing checked, a test file that does not load, or a
-  missing or malformed baseline.
+  missing or malformed baseline or `known-skips.json`.
 
-Problems that disappear are listed and do not fail. For tests, that can mean
-passed, skipped or removed.
+Problems that disappear are listed and do not fail. For tests, that means
+passed, removed or renamed, or skipped and in `known-skips.json`.
 
 Line and column numbers are not compared, so moving code is safe. A problem is
 its file, rule and message, so renaming a file, or changing a name or type that
 appears in the message, makes an old problem count as new. ESLint warnings are
 only counted. The build, the app import and the gate's own tests have no
 baseline and must succeed.
+
+## Known skips
+
+`known-skips.json` lists the tests that may be skipped. For `pytest` and
+`vitest` it maps each full test id to the reason for the skip, sorted by id. The
+reason is required. Ids are matched exactly, and an id with `*` or `?` is
+rejected. Pytest `xfail` counts as skipped, and so do Vitest `skip` and `todo`.
+A listed test that runs is fine. `--update` never writes this file: edit it by
+hand, and review additions like baseline changes.
+
+## Logs
+
+The repository is public, so its CI logs are too. The gate prints only file,
+line, test name, rule or error code, and error type. It never prints tool
+output, messages or source, and shows pytest parameters as `[...]`. For the
+detail, run the tool itself locally, for example `python -m pytest` in
+`backend`.
 
 ## Running a check
 

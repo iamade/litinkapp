@@ -1,0 +1,10 @@
+{
+ "pytest": {
+  "backend/tests/test_kan440_444_exact_pdf_fixtures.py::test_exact_fixture_checksums_are_the_psq_gate_files": "Needs the exact QA fixture PDFs, which are not in the repository.",
+  "backend/tests/test_kan440_444_exact_pdf_fixtures.py::test_frank_exact_pdf_bookmarks_preserve_volume_hierarchy_for_save": "Needs the exact QA fixture PDFs, which are not in the repository.",
+  "backend/tests/test_kan440_444_exact_pdf_fixtures.py::test_frank_exact_pdf_rejects_gappy_page_number_direct_detection": "Needs the exact QA fixture PDFs, which are not in the repository.",
+  "backend/tests/test_kan440_444_exact_pdf_fixtures.py::test_orwell_exact_pdf_preserves_front_body_parts_and_appendix": "Needs the exact QA fixture PDFs, which are not in the repository.",
+  "backend/tests/test_superadmin_setup.py::tests.test_superadmin_setup": "Opt-in live check against Supabase with a service-role key; runs only with RUN_SUPERADMIN_SETUP_TESTS=1."
+ },
+ "vitest": {}
+}

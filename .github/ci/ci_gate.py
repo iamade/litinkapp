@@ -6,6 +6,8 @@ Usage: python .github/ci/ci_gate.py CHECK [--update]
 Standard library only. Exit codes: 0 pass, 1 new problems, 2 the check could
 not be trusted (crash, empty or unreadable output, nothing checked). See
 .github/ci/README.md.
+
+CI logs are public: never print tool output, messages, source or values.
 """
 
 import argparse
@@ -17,12 +19,14 @@ import re
 import subprocess
 import sys
 import tempfile
+import warnings
 import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 BASELINES = Path(__file__).resolve().parent / "baselines"
+KNOWN_SKIPS = Path(__file__).resolve().parent / "known-skips.json"
 SEP = " | "
 NODE_BIN = "./node_modules/.bin/"
 PY = sys.executable
@@ -30,19 +34,20 @@ ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
 
 class GateError(Exception):
-    """The result cannot be trusted, so the gate must fail."""
+    """The result cannot be trusted. The text is printed, so keep it safe."""
 
 
 class Result:
     def __init__(self):
         self.found = Counter()  # identity -> count
-        self.lines = defaultdict(list)  # identity -> original output lines
+        self.places = defaultdict(list)  # identity -> safe text to print
+        self.skipped = set()  # identities of tests that did not run
         self.checked = 0  # files analysed, or tests collected
         self.notes = []  # informational only, never gates
 
-    def add(self, identity, line):
+    def add(self, identity, place):
         self.found[identity] += 1
-        self.lines[identity].append(line)
+        self.places[identity].append(place)
 
 
 # --- normalisation ---------------------------------------------------------
@@ -55,7 +60,7 @@ def rel(path, area):
     try:
         return absolute.relative_to(ROOT).as_posix()
     except ValueError:
-        raise GateError(f"path outside the repository: {path}") from None
+        raise GateError("the output names a path outside the repository") from None
 
 
 def message(text, area):
@@ -64,6 +69,65 @@ def message(text, area):
     text = re.sub(r"\blines? \d+", "line N", text)
     text = re.sub(r"line too long \(\d+ >", "line too long (N >", text)
     return " ".join(text.split())
+
+
+# --- safe output -----------------------------------------------------------
+
+
+CODE = re.compile(r"[\w@/.-]{1,80}")
+UNKNOWN_ERROR = "unknown error type"
+
+
+def label(name, identity):
+    """The printable part of an identity, without message text or parameters."""
+    if name == "pytest":
+        head, bracket, _ = identity.partition("[")
+        text = head + ("[...]" if bracket else "")
+    elif name in ("vitest", "black"):
+        text = identity
+    else:
+        path, code = (identity.split(SEP) + [""])[:2]
+        text = SEP.join((path, code if CODE.fullmatch(code) else "unknown code"))
+    return "".join(char if char.isprintable() else "?" for char in text)
+
+
+def repo_file(path, area):
+    """Repo-relative path of an existing first-party file, or None."""
+    try:
+        path = rel(path, area)
+    except GateError:
+        return None
+    if {"node_modules", "site-packages"} & set(path.split("/")):
+        return None
+    return path if (ROOT / path).is_file() else None
+
+
+PY_FRAME = re.compile(r"([\w./-]+\.py):(\d+):(?: ([A-Za-z_]\w{0,79})?)?")
+JS_ERROR = re.compile(r"((?:[A-Za-z]\w{0,70})?(?:Error|Exception))(?=:|\s|$)")
+JS_FRAME = re.compile(r"\s+at (?:.*\()?(?:file://)?(/[^():]+):(\d+):(\d+)\)?")
+
+
+def pytest_place(text, area):
+    """'file:line error type' from a junit traceback."""
+    lines = (text or "").rstrip().splitlines()
+    last = PY_FRAME.fullmatch(lines[-1]) if lines else None
+    kind = (last and last[3]) or UNKNOWN_ERROR
+    for match in filter(None, map(PY_FRAME.fullmatch, reversed(lines))):
+        path = repo_file(match[1], area)
+        if path:
+            return f"{path}:{match[2]} {kind}"
+    return kind
+
+
+def vitest_place(text, area):
+    """'file:line:column error type' from a JavaScript stack."""
+    found = JS_ERROR.match(text or "")
+    kind = found[1] if found else UNKNOWN_ERROR
+    for match in filter(None, map(JS_FRAME.fullmatch, (text or "").splitlines())):
+        path = repo_file(match[1], area)
+        if path:
+            return f"{path}:{match[2]}:{match[3]} {kind}"
+    return kind
 
 
 def require_rc(rc, allowed):
@@ -97,7 +161,7 @@ def parse_eslint(rc, out, err, report, area):
             first = item["message"].splitlines()[0]
             result.add(
                 SEP.join((path, rule, message(first, area))),
-                f"{path}:{item.get('line')}:{item.get('column')} {rule} {first}",
+                f"{path}:{item.get('line')}:{item.get('column')}",
             )
     result.notes.append(f"{warnings} warnings (reported only, not gated)")
     require_agreement(rc, result)
@@ -111,18 +175,21 @@ def parse_tsc(rc, out, err, report, area):
     # --listFiles prints every input file, so clean output is never empty.
     require_rc(rc, (0, 1, 2))
     result = Result()
-    for line in out.splitlines():
+    for number, line in enumerate(out.splitlines(), 1):
         match = TSC_ERROR.fullmatch(line)
         if match:
-            path, _, _, code, text = match.groups()
+            path, row, col, code, text = match.groups()
+            path = rel(path, area)
             # Continuation lines only elaborate, so the first line is the identity.
-            result.add(SEP.join((rel(path, area), code, message(text, area))), line)
+            result.add(
+                SEP.join((path, code, message(text, area))), f"{path}:{row}:{col}"
+            )
         elif line.startswith("/"):
             result.checked += (
                 "/node_modules/" not in line and Path(line).is_relative_to(ROOT)
             )
         elif line.strip() and not (line.startswith("  ") and result.found):
-            raise GateError(f"unrecognised tsc output: {line}")
+            raise GateError(f"unrecognised tsc output on line {number}")
     require_agreement(rc, result)
     return result
 
@@ -135,21 +202,28 @@ def parse_flake8(rc, out, err, report, area):
     # --benchmark adds the number of files processed.
     require_rc(rc, (0, 1))
     result = Result()
-    for line in out.splitlines():
+    for number, line in enumerate(out.splitlines(), 1):
         match = FLAKE8_ERROR.fullmatch(line)
         stat = FLAKE8_STAT.fullmatch(line)
         if match:
-            path, _, _, code, text = match.groups()
-            result.add(SEP.join((rel(path, area), code, message(text, area))), line)
+            path, row, col, code, text = match.groups()
+            path = rel(path, area)
+            result.add(
+                SEP.join((path, code, message(text, area))), f"{path}:{row}:{col}"
+            )
         elif stat:
             if stat[2] == "total files processed":
                 result.checked = int(float(stat[1]))
         elif line.strip():
-            raise GateError(f"unrecognised flake8 output: {line}")
+            raise GateError(f"unrecognised flake8 output on line {number}")
     require_agreement(rc, result)
     return result
 
 
+BLACK_FAILED = re.compile(
+    r"error: cannot format (.+?): "
+    r"(?:Cannot parse(?: for target version [\w ,.]+)?: (\d+):(\d+): )?"
+)
 BLACK_COUNTS = (
     (r"(\d+) files? would be reformatted", "would reformat"),
     (r"(\d+) files? would fail to reformat", "cannot format"),
@@ -162,11 +236,14 @@ def parse_black(rc, out, err, report, area):
     result = Result()
     for line in err.splitlines():
         match = re.match(r"would reformat (.+)", line)
-        failed = re.match(r"error: cannot format (.+?): ", line)
+        failed = BLACK_FAILED.match(line)
         if match:
-            result.add(SEP.join((rel(match[1], area), "would reformat")), line)
+            path = rel(match[1], area)
+            result.add(SEP.join((path, "would reformat")), path)
         elif failed:
-            result.add(SEP.join((rel(failed[1], area), "cannot format")), line)
+            path = rel(failed[1], area)
+            place = f"{path}:{failed[2]}:{failed[3]}" if failed[2] else path
+            result.add(SEP.join((path, "cannot format")), place)
     for pattern, kind in BLACK_COUNTS:
         match = re.search(pattern, err)
         count = int(match[1]) if match else 0
@@ -187,7 +264,7 @@ def parse_mypy(rc, out, err, report, area):
     require_rc(rc, (0, 1))
     result = Result()
     total = None
-    for line in out.splitlines():
+    for number, line in enumerate(out.splitlines(), 1):
         found = re.match(r"Found (\d+) errors? in \d+ files? \(checked (\d+)", line)
         clean = re.match(r"Success: no issues found in (\d+) source", line)
         match = MYPY_LINE.fullmatch(line)
@@ -200,9 +277,12 @@ def parse_mypy(rc, out, err, report, area):
                 coded = MYPY_CODE.fullmatch(match[4])
                 text, code = coded.groups() if coded else (match[4], "no-code")
                 path = rel(match[1], area)
-                result.add(SEP.join((path, code, message(text, area))), line)
+                result.add(
+                    SEP.join((path, code, message(text, area))),
+                    f"{path}:{match[2] or '?'}",
+                )
         elif line.strip():
-            raise GateError(f"unrecognised mypy output: {line}")
+            raise GateError(f"unrecognised mypy output on line {number}")
     if total != sum(result.found.values()):
         raise GateError(f"mypy reports {total} errors, parsed {sum(result.found.values())}")
     require_agreement(rc, result)
@@ -213,18 +293,22 @@ def parse_vitest(rc, out, err, report, area):
     require_rc(rc, (0, 1))
     data = json.loads(report)
     result = Result()
-    skipped = 0
     for suite in data["testResults"]:
         path = rel(suite["name"], area)
         tests = suite["assertionResults"]
         failed = [t for t in tests if t["status"] == "failed"]
         if not tests or (suite["status"] == "failed" and not failed):
-            raise GateError(f"test file failed to run: {path}: {suite.get('message')}")
+            place = vitest_place(suite.get("message"), area)
+            raise GateError(f"test file failed to run: {path} ({place})")
         result.checked += len(tests)
-        skipped += sum(t["status"] not in ("passed", "failed") for t in tests)
-        for test in failed:
+        for test in tests:
             name = " > ".join([*test["ancestorTitles"], test["title"]])
-            result.add(SEP.join((path, name)), f"{path} > {name}")
+            identity = SEP.join((path, name))
+            if test["status"] == "failed":
+                messages = test.get("failureMessages") or [""]
+                result.add(identity, vitest_place(messages[0], area))
+            elif test["status"] != "passed":  # skipped, pending, todo, disabled
+                result.skipped.add(identity)
     if result.checked != data["numTotalTests"]:
         raise GateError("vitest total disagrees with the listed tests")
     # The JSON report omits errors thrown outside a test; the summary has them.
@@ -233,7 +317,6 @@ def parse_vitest(rc, out, err, report, area):
         raise GateError("vitest summary not found")
     if re.search(r"^\s*Errors\s+\d+ error", text, re.M):
         raise GateError("vitest reported unhandled errors outside a test")
-    result.notes.append(f"{skipped} tests skipped or todo")
     require_agreement(rc, result)
     return result
 
@@ -243,21 +326,21 @@ def parse_pytest(rc, out, err, report, area):
     require_rc(rc, (0, 1))
     result = Result()
     seen = set()
-    for case in ET.fromstring(report).iter("testcase"):
+    for number, case in enumerate(ET.fromstring(report).iter("testcase"), 1):
         path = case.get("file")
         if not path:
-            raise GateError(f"test without a file: {case.attrib}")
+            raise GateError(f"testcase {number} in the report has no file")
         module = path.removesuffix(".py").replace("/", ".")
         owner = (case.get("classname") or "").removeprefix(module).strip(".")
         node = "::".join(
             [rel(path, area), *filter(None, owner.split(".")), case.get("name")]
         )
         seen.add(node)
-        if case.find("skipped") is not None:
-            result.notes.append(f"skipped: {node}")
+        if case.find("skipped") is not None:  # includes xfail
+            result.skipped.add(node)
         # A setup or teardown error counts as a failure of that test.
-        for _ in case.findall("failure") + case.findall("error"):
-            result.add(node, node)
+        for problem in case.findall("failure") + case.findall("error"):
+            result.add(node, pytest_place(problem.text, area))
     result.checked = len(seen)
     require_agreement(rc, result)
     return result
@@ -274,17 +357,22 @@ def run_syntax(area):
             result.checked += 1
             path = file.relative_to(ROOT).as_posix()
             try:
-                ast.parse(file.read_bytes(), filename=path)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")  # they would print source
+                    ast.parse(file.read_bytes(), filename=path)
             except (SyntaxError, ValueError) as exc:
                 text = getattr(exc, "msg", None) or str(exc)
-                line = f"{path}:{getattr(exc, 'lineno', '?')}: {text}"
+                row, col = getattr(exc, "lineno", None), getattr(exc, "offset", None)
                 kind = type(exc).__name__
-                result.add(SEP.join((path, kind, message(text, area))), line)
+                result.add(
+                    SEP.join((path, kind, message(text, area))),
+                    f"{path}:{row or '?'}:{col or '?'}",
+                )
     return result
 
 
 # --- checks ----------------------------------------------------------------
-# name: (directory, command, parser, timeout seconds, show full output)
+# name: (directory, command, parser, timeout seconds)
 # "{report}" is replaced by a temporary file path that the parser then reads.
 
 
@@ -295,42 +383,42 @@ def _tsc(project):
 CHECKS = {
     "eslint": (
         "frontend", [NODE_BIN + "eslint", ".", "--format", "json"],
-        parse_eslint, 600, False,
+        parse_eslint, 600,
     ),
-    "tsc-app": ("frontend", _tsc("tsconfig.app.json"), parse_tsc, 600, False),
-    "tsc-node": ("frontend", _tsc("tsconfig.node.json"), parse_tsc, 600, False),
+    "tsc-app": ("frontend", _tsc("tsconfig.app.json"), parse_tsc, 600),
+    "tsc-node": ("frontend", _tsc("tsconfig.node.json"), parse_tsc, 600),
     "vitest": (
         "frontend",
         [NODE_BIN + "vitest", "run", "--reporter=default", "--reporter=json",
          "--outputFile.json={report}"],
-        parse_vitest, 900, True,
+        parse_vitest, 900,
     ),
-    "syntax": ("backend", None, None, 0, False),
+    "syntax": ("backend", None, None, 0),
     "flake8": (
         "backend", [PY, "-m", "flake8", "--benchmark", "app", "tests"],
-        parse_flake8, 600, False,
+        parse_flake8, 600,
     ),
     "black": (
         "backend", [PY, "-m", "black", "--check", "app", "tests"],
-        parse_black, 600, False,
+        parse_black, 600,
     ),
     "mypy": (
         "backend",
         [PY, "-m", "mypy", "--config-file", "../.github/ci/mypy.ini", "app", "tests"],
-        parse_mypy, 1200, False,
+        parse_mypy, 1200,
     ),
     "pytest": (
         "backend",
         [PY, "-m", "pytest", "tests", "-o", "junit_family=xunit1",
          "--junitxml={report}"],
-        parse_pytest, 1200, True,
+        parse_pytest, 1200,
     ),
 }
 TEST_CHECKS = ("vitest", "pytest")
 
 
 def run_check(name):
-    area, command, parser, timeout, show = CHECKS[name]
+    area, command, parser, timeout = CHECKS[name]
     if command is None:
         return run_syntax(area)
     with tempfile.TemporaryDirectory() as tmp:
@@ -343,20 +431,19 @@ def run_check(name):
                 encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
-            raise GateError(f"could not run {name}: {exc}") from exc
-        if show:
-            print(done.stdout + done.stderr)
+            raise GateError(f"could not run {name}: {type(exc).__name__}") from None
         print(f"{name} exit code: {done.returncode}")
         try:
             text = ""
             if any("{report}" in arg for arg in command):
                 text = report.read_text(encoding="utf-8")
             return parser(done.returncode, done.stdout, done.stderr, text, area)
+        except GateError:
+            raise
         except Exception as exc:  # any parsing problem must fail the gate
-            if not show:
-                tail = (done.stdout + done.stderr).splitlines()[-40:]
-                print("\n".join(line[:500] for line in tail))
-            raise GateError(f"{type(exc).__name__}: {exc}") from exc
+            raise GateError(
+                f"could not read the {name} result: {type(exc).__name__}"
+            ) from None
 
 
 # --- baseline --------------------------------------------------------------
@@ -373,10 +460,28 @@ def load_baseline(name):
             and all(type(n) is int and n > 0 for n in entries.values())
         )
     except (OSError, ValueError, KeyError, AttributeError, TypeError) as exc:
-        raise GateError(f"baseline for {name} is unusable: {exc!r}") from exc
+        raise GateError(f"baseline for {name} is unusable: {type(exc).__name__}") from None
     if not valid:
         raise GateError(f"baseline for {name} is malformed")
     return data
+
+
+def load_known_skips(name):
+    """Tests of this check that may be skipped. The file is edited by hand."""
+    try:
+        data = json.loads(KNOWN_SKIPS.read_text(encoding="utf-8"))
+        valid = set(data) == set(TEST_CHECKS) and all(
+            type(skips) is dict
+            and list(skips) == sorted(skips)
+            and not any("*" in item or "?" in item for item in skips)
+            and all(type(why) is str and why.strip() for why in skips.values())
+            for skips in data.values()
+        )
+    except (OSError, ValueError, AttributeError, TypeError) as exc:
+        raise GateError(f"known-skips.json is unusable: {type(exc).__name__}") from None
+    if not valid:
+        raise GateError("known-skips.json needs sorted exact test ids, each with a reason")
+    return set(data[name])
 
 
 def write_baseline(name, result):
@@ -394,7 +499,7 @@ def write_baseline(name, result):
     (BASELINES / f"{name}.json").write_text(text, encoding="utf-8")
 
 
-def compare(name, result, baseline):
+def compare(name, result, baseline, known_skips=frozenset()):
     """Print the comparison and return True when nothing is worse."""
     if result.checked <= 0:
         raise GateError("nothing was checked")
@@ -403,18 +508,25 @@ def compare(name, result, baseline):
     for note in result.notes:
         print(f"note: {note}")
     for identity, count in sorted(gone.items()):
-        print(f"no longer reported ({count}): {identity}")
+        print(f"no longer reported ({count}): {label(name, identity)}")
     for identity, count in sorted(new.items()):
-        print(f"NEW ({count} above baseline of {known[identity]}): {identity}")
+        print(
+            f"NEW ({count} above baseline of {known[identity]}): {label(name, identity)}"
+        )
         # Line numbers move, so every current occurrence is a candidate.
-        for line in result.lines[identity][:10]:
-            print(f"    {line}")
+        for place in result.places[identity][:10]:
+            print(f"    {place}")
+    new_skips = result.skipped - known_skips
+    for identity in sorted(new_skips):
+        print(f"NEW SKIP: {label(name, identity)}")
+    if name in TEST_CHECKS:
+        print(f"skipped {len(result.skipped)}, not in known-skips.json {len(new_skips)}")
     print(
         f"{name}: checked {result.checked}, found {sum(result.found.values())}, "
         f"baseline {sum(known.values())}, new {sum(new.values())}, "
         f"no longer reported {sum(gone.values())}"
     )
-    passed = not new
+    passed = not new and not new_skips
     if name in TEST_CHECKS and result.checked < baseline["checked"]:
         print(f"FEWER TESTS: {result.checked} collected, baseline {baseline['checked']}")
         passed = False
@@ -428,6 +540,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         baseline = None if args.update else load_baseline(args.check)
+        known_skips = load_known_skips(args.check) if args.check in TEST_CHECKS else set()
         result = run_check(args.check)
         if args.update:
             if result.checked <= 0:
@@ -435,9 +548,12 @@ def main(argv=None):
             write_baseline(args.check, result)
             print(f"{args.check}: baseline written, {sum(result.found.values())} entries")
             return 0
-        passed = compare(args.check, result, baseline)
+        passed = compare(args.check, result, baseline, known_skips)
     except GateError as exc:
         print(f"GATE ERROR ({args.check}): {exc}")
+        return 2
+    except Exception as exc:  # a traceback could print values
+        print(f"GATE ERROR ({args.check}): unexpected {type(exc).__name__}")
         return 2
     print(f"{args.check}: {'PASS' if passed else 'FAIL'}")
     return 0 if passed else 1

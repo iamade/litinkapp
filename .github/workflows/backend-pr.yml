@@ -13,7 +13,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
-      # Dummy values only: the app needs them to import, nothing connects.
+      # Dummy values only: the app needs them to import. Some tests still try the
+      # network: test_registration calls localhost:8000, and two
+      # TestCreateSafeOpenAIMessages tests try to download a tokenizer file.
       PYTHONPATH: .
       DATABASE_URL: postgresql+asyncpg://u:p@localhost:5432/db
       ENVIRONMENT: development

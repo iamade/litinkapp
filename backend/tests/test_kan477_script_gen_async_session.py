@@ -168,6 +168,31 @@ class _FakeRAGService:
         }
 
 
+class _FakeAIService:
+    """Stands in for the provider ladder, tokenizer download and Redis."""
+
+    calls: list[tuple] = []
+
+    async def generate_emotional_map(self, script_content, characters):
+        self.calls.append((script_content, characters))
+        return [
+            {
+                "line_id": "1",
+                "character": "ISHMAEL",
+                "dialogue": "The ship waits.",
+                "scene": 1,
+                "emotional_state": "Hesitant",
+                "emotional_intensity": 4,
+                "subtext": "He is afraid to leave.",
+                "vocal_direction": "Whispered",
+                "facial_expression": "Furrowed brow",
+                "body_language": "Looking away",
+                "sound_effects": ["candle flicker"],
+                "background_music": "soft piano, melancholic",
+            }
+        ]
+
+
 def _user():
     return User(
         id=uuid.uuid4(),
@@ -218,6 +243,8 @@ async def test_generate_script_and_scenes_returns_200(monkeypatch):
     monkeypatch.setattr(ai_routes, "CreditService", _FakeCreditService)
     monkeypatch.setattr(ai_routes, "ScriptModelRouter", _FakeScriptModelRouter)
     monkeypatch.setattr(ai_routes, "RAGService", _FakeRAGService)
+    monkeypatch.setattr(ai_routes, "AIService", _FakeAIService)
+    monkeypatch.setattr(_FakeAIService, "calls", [])
 
     user = _user()
     book = _book(user)
@@ -240,5 +267,7 @@ async def test_generate_script_and_scenes_returns_200(monkeypatch):
             )
         assert resp.status_code == 200, f"body: {resp.text[:800]}"
         assert resp.headers.get("X-Resolved-Model") == "kan477-test-model"
+        assert len(_FakeAIService.calls) == 1
+        assert [e["line_id"] for e in resp.json()["emotional_map"]] == ["1"]
     finally:
         app.dependency_overrides.clear()
