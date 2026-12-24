@@ -23,6 +23,16 @@ from app.core.services.cinematic_episode_gate_service import CinematicEpisodeGat
 from app.core.services.shot_diversity_service import ShotDiversityService
 from app.core.services.continuity_service import ContinuityService
 
+from .ownership import (
+    require_diversity_report,
+    require_line,
+    require_reference_not_foreign,
+    require_segment_in_generation,
+    require_sequence_unit,
+    require_shots_in_generation,
+    require_video_generation,
+)
+
 
 router = APIRouter()
 
@@ -216,6 +226,8 @@ async def create_sequence_units(
     current_user: User = Depends(get_current_active_user),
 ):
     """Create sequence units for a video generation."""
+    generation = await require_video_generation(session, vg_id, current_user)
+    vg_id = str(generation.id)
     try:
         units_data = [unit.dict() for unit in request.units]
         created = await _gate_service.create_sequence_units(vg_id, units_data, session)
@@ -234,6 +246,8 @@ async def list_sequence_units(
     current_user: User = Depends(get_current_active_user),
 ):
     """List all sequence units for a video generation."""
+    generation = await require_video_generation(session, vg_id, current_user)
+    vg_id = str(generation.id)
     try:
         units = await _gate_service.get_sequence_units(vg_id, session)
         return units
@@ -252,6 +266,8 @@ async def update_sequence_unit(
     current_user: User = Depends(get_current_active_user),
 ):
     """Update a sequence unit."""
+    unit = await require_sequence_unit(session, unit_id, current_user)
+    unit_id = str(unit.id)
     try:
         update_data = {k: v for k, v in request.dict().items() if v is not None}
         updated = await _gate_service.update_sequence_unit(unit_id, update_data, session)
@@ -277,6 +293,8 @@ async def get_full_line_tracking(
     current_user: User = Depends(get_current_active_user),
 ):
     """Get all tracked lines for a video generation, grouped by sequence unit."""
+    generation = await require_video_generation(session, vg_id, current_user)
+    vg_id = str(generation.id)
     try:
         lines = await _gate_service.get_full_line_tracking(vg_id, session)
         return lines
@@ -292,6 +310,12 @@ async def update_line_tracking_stage(
     current_user: User = Depends(get_current_active_user),
 ):
     """Update a line tracking record's stage as it progresses through the pipeline."""
+    line = await require_line(session, line_id, current_user)
+    line_id = str(line.id)
+    if request.shot_id is not None:
+        await require_shots_in_generation(
+            session, [request.shot_id], line.video_generation_id
+        )
     try:
         data = request.model_dump(exclude={"status"}, exclude_none=True)
         result = await _gate_service.track_line_through_pipeline(
@@ -319,6 +343,8 @@ async def analyze_shot_diversity(
     current_user: User = Depends(get_current_active_user),
 ):
     """Trigger shot diversity analysis for a video generation."""
+    generation = await require_video_generation(session, vg_id, current_user)
+    vg_id = str(generation.id)
     try:
         result = await _diversity_service.analyze_shots(vg_id, session)
         return result
@@ -333,6 +359,8 @@ async def get_shot_diversity_report(
     current_user: User = Depends(get_current_active_user),
 ):
     """Get the latest shot diversity report for a video generation."""
+    generation = await require_video_generation(session, vg_id, current_user)
+    vg_id = str(generation.id)
     try:
         result = await _diversity_service.get_report(vg_id, session)
         return result
@@ -348,9 +376,16 @@ async def mark_intentional_motif(
     current_user: User = Depends(get_current_active_user),
 ):
     """Mark a shot as an intentional motif (overrides duplicate flag)."""
+    report = await require_diversity_report(session, report_id, current_user)
+    report_id = str(report.id)
+    shot_id = str(
+        await require_segment_in_generation(
+            session, request.shot_id, report.video_generation_id
+        )
+    )
     try:
         result = await _diversity_service.mark_intentional_motif(
-            report_id, request.shot_id, request.reason, session
+            report_id, shot_id, request.reason, session
         )
         return result
     except ValueError as e:
@@ -375,6 +410,10 @@ async def create_continuity_reference(
     current_user: User = Depends(get_current_active_user),
 ):
     """Create a continuity reference for a character, world element, prop, or location."""
+    generation = await require_video_generation(session, vg_id, current_user)
+    vg_id = str(generation.id)
+    await require_shots_in_generation(session, request.shot_ids, generation.id)
+    await require_reference_not_foreign(session, request.reference_id, current_user)
     try:
         result = await _continuity_service.create_reference(
             vg_id,
@@ -402,6 +441,8 @@ async def list_continuity_references(
     current_user: User = Depends(get_current_active_user),
 ):
     """List continuity references, optionally filtered by type."""
+    generation = await require_video_generation(session, vg_id, current_user)
+    vg_id = str(generation.id)
     try:
         result = await _continuity_service.get_references(vg_id, reference_type, session)
         return result
@@ -416,6 +457,8 @@ async def run_adjacent_shot_qa(
     current_user: User = Depends(get_current_active_user),
 ):
     """Run adjacent-shot continuity QA for a video generation."""
+    generation = await require_video_generation(session, vg_id, current_user)
+    vg_id = str(generation.id)
     try:
         result = await _continuity_service.run_adjacent_shot_qa(vg_id, session)
         return result
@@ -430,6 +473,8 @@ async def validate_track_consistency(
     current_user: User = Depends(get_current_active_user),
 ):
     """Validate track consistency (narrator, dialogue, music, ambience) across sequence units."""
+    generation = await require_video_generation(session, vg_id, current_user)
+    vg_id = str(generation.id)
     try:
         result = await _continuity_service.validate_track_consistency(vg_id, session)
         return result
@@ -452,6 +497,8 @@ async def get_episode_gate_status(
     current_user: User = Depends(get_current_active_user),
 ):
     """Get full episode gate status — all gates at once."""
+    generation = await require_video_generation(session, vg_id, current_user)
+    vg_id = str(generation.id)
     try:
         # Structure validation
         structure = await _gate_service.validate_episode_structure(vg_id, session)
