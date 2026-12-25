@@ -37,6 +37,7 @@ _TRAILER_CONFIG_DEFAULTS = {
 
 def _detect_trailer_intent(
     parsed_consultation_data: Optional[dict],
+    content_type: Optional[str] = None,
 ) -> tuple[Optional[str], Dict[str, Any]]:
     """KAN-146: detect trailer intent from a parsed consultation payload.
 
@@ -46,9 +47,15 @@ def _detect_trailer_intent(
     sends agreements.content_type per AIConsultationModal.tsx. trailer_config
     starts from defaults and overrides only the three known keys when present
     in agreements.
+
+    KAN-543: the upload form's content_type also counts, since the page can
+    send the chosen trailer there without it appearing in consultation data.
     """
+    form_content_type = str(content_type or "").strip().lower()
     if not parsed_consultation_data:
-        return None, {}
+        if form_content_type not in _TRAILER_ACTIONS:
+            return None, {}
+        parsed_consultation_data = {}
     recommended = parsed_consultation_data.get("recommended_action", "") or ""
     action = parsed_consultation_data.get("action_to_take", "") or ""
     agreements = parsed_consultation_data.get("agreements", {}) or {}
@@ -59,6 +66,7 @@ def _detect_trailer_intent(
         recommended in _TRAILER_ACTIONS
         or action in _TRAILER_ACTIONS
         or agreement_content_type in _TRAILER_ACTIONS
+        or form_content_type in _TRAILER_ACTIONS
     )
     if not trailer_intent:
         return None, {}
@@ -73,6 +81,7 @@ def _resolve_trailer_output(
     output_type: Optional[str],
     trailer_config_raw: Optional[str],
     parsed_consultation_data: Optional[dict],
+    content_type: Optional[str] = None,
 ) -> tuple[Optional[str], Dict[str, Any]]:
     """KAN-473: resolve (output_type, trailer_config) for the upload path.
 
@@ -86,7 +95,7 @@ def _resolve_trailer_output(
     - any other explicit output_type: config stays empty.
     """
     if output_type is None:
-        return _detect_trailer_intent(parsed_consultation_data)
+        return _detect_trailer_intent(parsed_consultation_data, content_type)
 
     if output_type != "trailer":
         return output_type, {}
@@ -184,7 +193,7 @@ async def create_project_upload(
     # trailer runs always get a non-empty config (form JSON > consultation
     # agreements > defaults); absent output_type keeps KAN-146 detection.
     output_type, trailer_config = _resolve_trailer_output(
-        output_type, trailer_config, parsed_consultation_data
+        output_type, trailer_config, parsed_consultation_data, content_type
     )
     if output_type is None:
         output_type = "full_production"

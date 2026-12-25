@@ -430,3 +430,66 @@ def test_resolve_trailer_output_contract_matrix():
     ot, cfg = resolve("trailer", json.dumps([1, 2, 3]), None)
     assert ot == "trailer"
     assert cfg["tone"] == "epic"
+
+
+# ---------------------------------------------------------------------------
+# KAN-543: upload fallback (no output_type) with the payload the page sends
+# ---------------------------------------------------------------------------
+
+
+def _page_payload(content_type: str, agreements_content_type=None) -> dict:
+    """Form fields CreatorStudio/projectService send after a consultation."""
+    agreements = {"universe_name": "Test Universe", "terminology": "Film"}
+    # JSON.stringify drops an undefined content_type.
+    if agreements_content_type:
+        agreements["content_type"] = agreements_content_type
+    return {
+        "project_type": "entertainment",
+        "content_terminology": "Film",
+        "universe_name": "Test Universe",
+        "content_type": content_type,
+        "consultation_data": json.dumps(
+            {
+                "conversation": [{"role": "assistant", "content": "Analyzed."}],
+                "agreements": agreements,
+            }
+        ),
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("agreements_content_type", [None, "trailer_promo"])
+async def test_upload_fallback_detects_trailer_from_page_payload(
+    monkeypatch, agreements_content_type
+):
+    fake_session = _FakeSession(results=[])
+    response = await _post_upload(
+        fake_session,
+        monkeypatch,
+        data=_page_payload("trailer_promo", agreements_content_type),
+    )
+    assert response.status_code == 202, response.text
+
+    project = _project_added(fake_session)
+    assert project.output_type == "trailer"
+    assert project.trailer_config == {
+        "target_duration_seconds": 90,
+        "tone": "epic",
+        "style": "cinematic",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content_type", ["ad", "storyboard", "single_script"])
+async def test_upload_fallback_leaves_other_content_types_alone(
+    monkeypatch, content_type
+):
+    fake_session = _FakeSession(results=[])
+    response = await _post_upload(
+        fake_session, monkeypatch, data=_page_payload(content_type, content_type)
+    )
+    assert response.status_code == 202, response.text
+
+    project = _project_added(fake_session)
+    assert project.output_type == "full_production"
+    assert project.trailer_config == {}
