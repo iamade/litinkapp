@@ -42,6 +42,9 @@ interface SceneVideo {
   model?: string;
   method?: string;
   scene_sequence?: number;
+  scene_number?: number;
+  shot_index?: number;
+  audio_dropped?: { reason: string; message: string } | null;
 }
 
 interface VideoPreviewProps {
@@ -56,6 +59,26 @@ interface VideoPreviewProps {
   selectedScene?: VideoScene | null; // Currently selected scene for shot-level filtering
   onDeleteGeneration?: (genId: string) => void; // Callback to delete a generation
 }
+
+// KAN-544: scenes whose clip was made without its audio.
+export const DroppedAudioWarning: React.FC<{ sceneVideos: (SceneVideo | null)[] }> = ({ sceneVideos }) => {
+  const affected = sceneVideos.filter((sv): sv is SceneVideo => !!sv?.audio_dropped);
+  if (affected.length === 0) return null;
+
+  return (
+    <div role="alert" className="rounded-lg border border-yellow-600 bg-yellow-900/20 px-3 py-2 text-sm text-yellow-500">
+      <p className="font-medium">Some clips were made without their audio:</p>
+      <ul className="mt-1 list-disc pl-5">
+        {affected.map((sv, i) => (
+          <li key={(sv.video_url ?? '') + i}>
+            Scene {sv.scene_number ?? sv.scene_sequence}
+            {sv.shot_index ? `, shot ${sv.shot_index}` : ''}: {sv.audio_dropped?.message}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+};
 
 const VideoPreview: React.FC<VideoPreviewProps> = (props) => {
   const { scenes, currentSceneIndex = 0, isPlaying, onSceneChange, onPlayPause, videoUrl, videoGenerations = [], selectedScript, selectedScene, onDeleteGeneration } = props;
@@ -848,6 +871,8 @@ const VideoPreview: React.FC<VideoPreviewProps> = (props) => {
             </div>
           </div>
         )}
+
+        <DroppedAudioWarning sceneVideos={sceneVideos} />
 
         {/* Generation info footer */}
         {selectedGen && (

@@ -24,6 +24,13 @@ from app.core.services.file import FileService
 from app.core.config import settings
 
 from app.core.services.modelslab_v7_video import ModelsLabV7VideoService
+from app.videos.dropped_audio import (
+    AUDIO_PAD_FAILED,
+    AUDIO_TOO_LONG,
+    AUDIO_UNREADABLE,
+    PROVIDER_REJECTED_AUDIO,
+    dropped_audio_record,
+)
 from app.videos.association_integrity import (
     extract_shot_selections,
     dedupe_scene_videos,
@@ -1783,6 +1790,7 @@ async def generate_scene_videos(
                 scene_id, audio_files, selected_audio_ids=selected_audio_ids
             )
             init_audio_url = None
+            audio_dropped_reason = None
 
             if scene_audio:
                 audio_duration = scene_audio.get("duration", 0)
@@ -1809,6 +1817,7 @@ async def generate_scene_videos(
                     print(
                         f"[SCENE AUDIO] {scene_id}: duration ({audio_duration}s) exceeds max ({max_audio}s). Skipping audio."
                     )
+                    audio_dropped_reason = AUDIO_TOO_LONG
                 elif min_audio and audio_duration > 0 and audio_duration < min_audio:
                     print(
                         f"[SCENE AUDIO] {scene_id}: duration ({audio_duration}s) below min ({min_audio}s). Padding with silence..."
@@ -1830,15 +1839,18 @@ async def generate_scene_videos(
                                 f"[SCENE AUDIO] {scene_id}: Failed to pad audio, skipping."
                             )
                             init_audio_url = None
+                            audio_dropped_reason = AUDIO_PAD_FAILED
                     except Exception as e:
                         print(f"[SCENE AUDIO] {scene_id}: Error padding audio: {e}")
                         init_audio_url = None
+                        audio_dropped_reason = AUDIO_PAD_FAILED
                 elif audio_duration <= 0:
                     # KAN-166: Audio with duration <= 0 (even after probing) is effectively broken
                     print(
                         f"[SCENE AUDIO] {scene_id}: duration unknown/unproable ({audio_duration}s). Skipping audio."
                     )
                     init_audio_url = None
+                    audio_dropped_reason = AUDIO_UNREADABLE
                 else:
                     init_audio_url = scene_audio.get("audio_url")
                     print(
@@ -1973,7 +1985,9 @@ async def generate_scene_videos(
 
             if provider_result.get("status") == "success":
                 video_url = provider_result.get("video_url")
-                has_lipsync = bool(init_audio_url)
+                if provider_result.get("audio_dropped"):
+                    audio_dropped_reason = PROVIDER_REJECTED_AUDIO
+                has_lipsync = bool(provider_init_audio_url) and not audio_dropped_reason
 
                 # Persist video from CDN to our own S3 storage
                 if video_url:
@@ -2181,6 +2195,7 @@ async def generate_scene_videos(
                             "method": "veo2_image_to_video_sequential",
                             "model": current_model_id,
                             "has_lipsync": has_lipsync,
+                            "audio_dropped": dropped_audio_record(audio_dropped_reason),
                             "audio_id": scene_audio.get("id") if scene_audio else None,
                             "audio_url": scene_audio.get("audio_url") if scene_audio else None,
                             "audio_scene_number": scene_audio.get("scene_number") if scene_audio else None,
