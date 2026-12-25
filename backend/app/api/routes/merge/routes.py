@@ -366,12 +366,11 @@ async def download_merge_result(
                 detail=f"Merge operation is not completed. Current status: {merge_op.merge_status}",
             )
 
-        # Check download limits + tier permissions (Free tier blocked, watermark toggle enforced)
+        # Check download limits + tier permissions (Free tier blocked, watermark toggle enforced).
+        # Read-only: the download is recorded only after the file has been fetched.
         manager = SubscriptionManager(session)
-        download_check = await manager.check_and_record_download(
+        download_check = await manager.check_download(
             uuid.UUID(user_id),
-            merge_id=merge_id,
-            resource_type="merge",
             remove_watermark=remove_watermark,
         )
         if not download_check["can_download"]:
@@ -379,6 +378,8 @@ async def download_merge_result(
                 status_code=403,
                 detail=download_check["message"],
             )
+        # Don't hold a database transaction open while fetching from storage
+        await session.commit()
 
         # Determine which file to serve: clean or watermarked
         serve_clean = download_check.get("serve_clean", False)
@@ -405,7 +406,7 @@ async def download_merge_result(
         # Download file from Local Storage
         try:
             file_content = await storage_service.download(storage_path)
-            if file_content is None:
+            if not file_content:
                 raise HTTPException(status_code=404, detail="File not found in storage")
         except Exception as e:
             print(f"[MERGE DOWNLOAD] Error downloading from storage: {str(e)}")
@@ -427,8 +428,8 @@ async def download_merge_result(
         # Create file-like object for streaming
         file_like = io.BytesIO(file_content)
 
-        # Return streaming response
-        return StreamingResponse(
+        # Build the response first, so a failure here does not use up a download
+        response = StreamingResponse(
             file_like,
             media_type=content_type,
             headers={
@@ -436,6 +437,19 @@ async def download_merge_result(
                 "Content-Length": str(len(file_content)),
             },
         )
+
+        # Count the download. This re-checks the limit atomically, because other
+        # requests may have used the remaining allowance during the fetch.
+        record = await manager.check_and_record_download(
+            uuid.UUID(user_id),
+            merge_id=merge_id,
+            resource_type="merge",
+            remove_watermark=remove_watermark,
+        )
+        if not record["can_download"]:
+            raise HTTPException(status_code=403, detail=record["message"])
+
+        return response
 
     except HTTPException:
         raise

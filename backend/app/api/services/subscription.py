@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 from enum import Enum
 import html as html_module
 import stripe
+from sqlalchemy import text
 from sqlmodel import select, col
 from sqlmodel.ext.asyncio.session import AsyncSession
 from app.core.config import settings
@@ -1134,15 +1135,26 @@ class SubscriptionManager:
             "max_resolution": download_limits["max_resolution"],
         }
 
-    async def check_and_record_download(
+    async def _lock_user_downloads(self, user_id: uuid.UUID) -> None:
+        """
+        Serialise download recording per user across processes until the
+        current transaction ends. PostgreSQL only; other dialects (SQLite in
+        tests) take no lock.
+        """
+        if self.session.get_bind().dialect.name != "postgresql":
+            return
+        await self.session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+            {"key": f"user_downloads:{user_id}"},
+        )
+
+    async def check_download(
         self,
         user_id: uuid.UUID,
-        merge_id: str = None,
-        resource_type: str = "merge",
         remove_watermark: bool = False,
     ) -> Dict[str, Any]:
         """
-        Check if user can download and record the download if allowed.
+        Check whether a download is allowed, without recording it.
         Returns status dict with can_download flag, message, and serve_clean indicator.
         """
         status = await self.get_download_status(user_id)
@@ -1177,6 +1189,32 @@ class SubscriptionManager:
                     "daily_limit": status["daily_limit"],
                 }
 
+        return {
+            "can_download": True,
+            "serve_clean": serve_clean,
+            "downloads_today": status["downloads_today"],
+            "daily_limit": status["daily_limit"],
+        }
+
+    async def check_and_record_download(
+        self,
+        user_id: uuid.UUID,
+        merge_id: str = None,
+        resource_type: str = "merge",
+        remove_watermark: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Check if user can download and record the download if allowed.
+        Call only once the file is in hand: a recorded row uses up a download.
+        The check and insert are atomic per user (see _lock_user_downloads).
+        Returns status dict with can_download flag, message, and serve_clean indicator.
+        """
+        await self._lock_user_downloads(user_id)
+        check = await self.check_download(user_id, remove_watermark=remove_watermark)
+        if not check["can_download"]:
+            await self.session.commit()  # release the lock
+            return check
+
         # Record the download
         download = UserDownload(
             user_id=user_id,
@@ -1188,7 +1226,7 @@ class SubscriptionManager:
 
         return {
             "can_download": True,
-            "serve_clean": serve_clean,
-            "downloads_today": status["downloads_today"] + 1,
-            "daily_limit": status["daily_limit"],
+            "serve_clean": check["serve_clean"],
+            "downloads_today": check["downloads_today"] + 1,
+            "daily_limit": check["daily_limit"],
         }
