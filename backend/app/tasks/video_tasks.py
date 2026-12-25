@@ -1791,6 +1791,7 @@ async def generate_scene_videos(
             )
             init_audio_url = None
             audio_dropped_reason = None
+            audio_padded = False
 
             if scene_audio:
                 audio_duration = scene_audio.get("duration", 0)
@@ -1831,6 +1832,7 @@ async def generate_scene_videos(
 
                         if padded_url:
                             init_audio_url = padded_url
+                            audio_padded = True
                             print(
                                 f"[SCENE AUDIO] {scene_id}: Usage padded audio: {padded_url}"
                             )
@@ -1912,10 +1914,15 @@ async def generate_scene_videos(
                         starting_image_url,
                         scene_image_for_prompt or scene_image,
                     )
-                provider_source_audio_url = select_provider_media_source(
-                    init_audio_url,
-                    scene_audio,
-                )
+                # KAN-544: a preserved CDN link points at the original file, so
+                # it must not replace a dropped (None) or padded audio source.
+                if audio_dropped_reason or audio_padded:
+                    provider_source_audio_url = init_audio_url
+                else:
+                    provider_source_audio_url = select_provider_media_source(
+                        init_audio_url,
+                        scene_audio,
+                    )
                 provider_image_url = normalize_media_url_for_provider(provider_source_image_url)
                 provider_init_audio_url = (
                     normalize_media_url_for_provider(provider_source_audio_url)
