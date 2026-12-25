@@ -121,6 +121,9 @@ class ModelsLabV7VideoService:
             current_model_id = attempt["model_id"]
             current_description = attempt["description"]
 
+            # KAN-544: per attempt, so a later fallback that keeps audio is not flagged.
+            audio_dropped = False
+
             try:
                 payload = {
                     "model_id": current_model_id,
@@ -194,7 +197,7 @@ class ModelsLabV7VideoService:
                                 f"[MODELSLAB V7 VIDEO] Audio duration error: {result['error']}. "
                                 f"Retrying without init_audio for model {current_model_id}"
                             )
-                            payload.pop("init_audio", None)
+                            audio_dropped = payload.pop("init_audio", None) is not None
                             async with session.post(
                                 self.image_to_video_endpoint,
                                 json=payload,
@@ -235,8 +238,12 @@ class ModelsLabV7VideoService:
                                 poll_result = await self._poll_for_video_completion(
                                     fetch_result, future_links
                                 )
+                                if audio_dropped:
+                                    poll_result["audio_dropped"] = True
                                 return poll_result
 
+                        if audio_dropped:
+                            processed_response["audio_dropped"] = True
                         return processed_response
 
             except Exception as e:
