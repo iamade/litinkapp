@@ -3,6 +3,7 @@
 Offline: provider, ffmpeg, storage, download and database are faked.
 """
 
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -56,7 +57,16 @@ def _fake_provider(monkeypatch, bodies):
     return sent
 
 
-async def _run(monkeypatch, *, duration, bodies=(OK,), padded=None, probed=None, pad_error=None):
+async def _run(
+    monkeypatch,
+    *,
+    duration,
+    bodies=(OK,),
+    padded=None,
+    probed=None,
+    pad_error=None,
+    audio_extra=None,
+):
     sent = _fake_provider(monkeypatch, bodies)
     monkeypatch.setattr(
         video_tasks,
@@ -91,6 +101,7 @@ async def _run(monkeypatch, *, duration, bodies=(OK,), padded=None, probed=None,
                     "scene_number": 1,
                     "audio_url": AUDIO_URL,
                     "duration": duration,
+                    **(audio_extra or {}),
                 }
             ]
         },
@@ -162,3 +173,65 @@ async def test_good_audio_has_no_warning(monkeypatch, duration, padded):
     assert sent[0]["init_audio"]
     assert clip["has_lipsync"] is True
     assert clip.get("audio_dropped") is None
+
+
+CDN_AUDIO_URL = "https://cdn.example.com/audio/original.mp3"
+PADDED_URL = "https://media.example.com/audio/padded.mp3"
+UNAVAILABLE = {
+    "status": "error",
+    "message": "Video cannot be generated at the moment, try use another model",
+}
+
+
+def _fresh_cdn():
+    return {
+        "provider_audio_url": CDN_AUDIO_URL,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "duration,pad_error,reason",
+    [
+        (10_000, None, "audio_too_long"),
+        (0, None, "audio_unreadable"),
+        (0.2, None, "audio_pad_failed"),
+        (0.2, RuntimeError("broke"), "audio_pad_failed"),
+    ],
+)
+async def test_dropped_audio_ignores_fresh_cdn_link(
+    monkeypatch, duration, pad_error, reason
+):
+    # Primary model is unavailable, so the fallback model is exercised too.
+    clip, sent = await _run(
+        monkeypatch,
+        duration=duration,
+        pad_error=pad_error,
+        bodies=(UNAVAILABLE, OK),
+        audio_extra=_fresh_cdn(),
+    )
+    assert len(sent) == 2
+    assert all("init_audio" not in payload for payload in sent)
+    _assert_dropped(clip, reason)
+
+
+@pytest.mark.asyncio
+async def test_padded_audio_replaces_fresh_cdn_link(monkeypatch):
+    clip, sent = await _run(
+        monkeypatch,
+        duration=0.2,
+        padded=PADDED_URL,
+        bodies=(UNAVAILABLE, OK),
+        audio_extra=_fresh_cdn(),
+    )
+    assert [payload.get("init_audio") for payload in sent] == [PADDED_URL] * 2
+    assert clip["has_lipsync"] is True
+    assert clip["audio_dropped"] is None
+
+
+@pytest.mark.asyncio
+async def test_untouched_audio_uses_fresh_cdn_link(monkeypatch):
+    clip, sent = await _run(monkeypatch, duration=4, audio_extra=_fresh_cdn())
+    assert sent[0]["init_audio"] == CDN_AUDIO_URL
+    assert clip["has_lipsync"] is True
