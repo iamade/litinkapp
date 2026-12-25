@@ -1,4 +1,4 @@
-import { apiClient } from "../lib/api";
+import { apiClient, RequestOptions } from "../lib/api";
 import { normalizeGenerationStatus } from "../lib/videoGenerationApi";
 
 interface Book {
@@ -293,7 +293,7 @@ export const userService = {
     chapterId: string
   ): Promise<{ chapter_id: string; scripts: GeneratedScript[] }> => {
     return apiClient.get<{ chapter_id: string; scripts: GeneratedScript[] }>(
-      `/ai/scripts/${chapterId}`
+      `/ai/scripts/${chapterId}`, { silent: true }
     );
   },
 
@@ -331,7 +331,7 @@ export const userService = {
     videoGenId: string
   ): Promise<VideoStatus> => {
     const response = await apiClient.get<VideoStatus>(
-      `/ai/video-generation-status/${videoGenId}`
+      `/ai/video-generation-status/${videoGenId}`, { silent: true }
     );
     
     // Normalize status to ensure consistent frontend handling
@@ -344,15 +344,17 @@ export const userService = {
   },
 
   // Image generation methods
-  async getChapterImages(chapterId: string): Promise<ChapterImagesResponse> {
+  async getChapterImages(chapterId: string, options?: RequestOptions): Promise<ChapterImagesResponse> {
     return apiClient.get<ChapterImagesResponse>(
-      `/chapters/${chapterId}/images`
+      `/chapters/${chapterId}/images`,
+      options
     );
   },
 
-  async getScriptImages(scriptId: string): Promise<ChapterImagesResponse> {
+  async getScriptImages(scriptId: string, options?: RequestOptions): Promise<ChapterImagesResponse> {
     return apiClient.get<ChapterImagesResponse>(
-      `/ai/script/${scriptId}/images`
+      `/ai/script/${scriptId}/images`,
+      options
     );
   },
 
@@ -457,7 +459,7 @@ export const userService = {
     recordId: string
   ): Promise<ImageStatusResponse> {
     return apiClient.get<ImageStatusResponse>(
-      `/chapters/${chapterId}/images/status/${recordId}`
+      `/chapters/${chapterId}/images/status/${recordId}`, { silent: true }
     );
   },
 
@@ -485,9 +487,9 @@ export const userService = {
   },
 
   // Audio generation methods
-  async getChapterAudio(chapterId: string, scriptId?: string) {
+  async getChapterAudio(chapterId: string, scriptId?: string, options?: RequestOptions) {
     const params = scriptId ? `?script_id=${scriptId}` : '';
-    return apiClient.get<any>(`/chapters/${chapterId}/audio${params}`);
+    return apiClient.get<any>(`/chapters/${chapterId}/audio${params}`, options);
   },
 
   async generateSceneDialogue(
@@ -633,7 +635,8 @@ export const userService = {
 
   async getPlotOverview(bookId: string) {
     const response = await apiClient.get<any>(
-      `/plots/books/${bookId}/overview`
+      `/plots/books/${bookId}/overview`,
+      { silent: true } // both plot hooks expose isLoading
     );
     return response;
   },
@@ -679,7 +682,8 @@ export const userService = {
   // Get project plot overview (uses project-specific endpoint)
   async getProjectPlotOverview(projectId: string) {
     const response = await apiClient.get<any>(
-      `/plots/projects/${projectId}/overview`
+      `/plots/projects/${projectId}/overview`,
+      { silent: true } // both plot hooks expose isLoading
     );
     return response;
   },
@@ -745,7 +749,7 @@ export const userService = {
     metadata?: any;
     error?: string;
   }> {
-    return apiClient.get(`/characters/${characterId}/image-status`);
+    return apiClient.get(`/characters/${characterId}/image-status`, { silent: true });
   },
 
   async setDefaultCharacterImage(characterId: string, imageUrl: string) {

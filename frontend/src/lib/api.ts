@@ -83,27 +83,40 @@ async function refreshToken(): Promise<boolean> {
 
 let refreshPromise: Promise<boolean> | null = null;
 
-let setLoading: ((v: boolean) => void) | null = null;
-export function setLoadingContextSetter(setter: (v: boolean) => void) {
-  setLoading = setter;
+/**
+ * KAN-228: pass `silent` for background requests and for requests whose caller
+ * already renders its own progress indicator. They never raise the overlay.
+ */
+export interface RequestOptions {
+  silent?: boolean;
 }
 
-async function withLoading<T>(fn: () => Promise<T>): Promise<T> {
-  if (setLoading) setLoading(true);
+let setLoading: ((v: boolean) => void) | null = null;
+let pendingForeground = 0;
+export function setLoadingContextSetter(setter: (v: boolean) => void) {
+  setLoading = setter;
+  setter(pendingForeground > 0);
+}
+
+async function withLoading<T>(fn: () => Promise<T>, options?: RequestOptions): Promise<T> {
+  if (options?.silent) return fn();
+  pendingForeground += 1;
+  setLoading?.(true);
   try {
     return await fn();
   } finally {
-    if (setLoading) setLoading(false);
+    pendingForeground -= 1;
+    setLoading?.(pendingForeground > 0);
   }
 }
 
 export const apiClient = {
-  async get<T>(endpoint: string): Promise<T> {
-    return withLoading(() => this.request<T>(endpoint, "GET"));
+  async get<T>(endpoint: string, options?: RequestOptions): Promise<T> {
+    return withLoading(() => this.request<T>(endpoint, "GET"), options);
   },
 
-  async post<T>(endpoint: string, body: unknown): Promise<T> {
-    return withLoading(() => this.request<T>(endpoint, "POST", body));
+  async post<T>(endpoint: string, body: unknown, options?: RequestOptions): Promise<T> {
+    return withLoading(() => this.request<T>(endpoint, "POST", body), options);
   },
 
   async put<T>(endpoint: string, body: unknown): Promise<T> {

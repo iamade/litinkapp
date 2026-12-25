@@ -1,3 +1,4 @@
+import type { RequestOptions } from '../lib/api';
 import { useState, useCallback, useRef, useEffect } from 'react';
 import { userService } from '../services/userService';
 import { toast } from 'react-hot-toast';
@@ -45,7 +46,8 @@ type StopPolling = () => void;
 export const useImageGeneration = (
   chapterId: string | null, 
   selectedScriptId: string | null,
-  scenes?: string[] // Optional: providing scenes allows for recovery of missing scene numbers
+  scenes?: string[], // Optional: providing scenes allows for recovery of missing scene numbers
+  { silent = false }: RequestOptions = {} // KAN-228: background preload
 ) => {
   const [sceneImages, setSceneImages] = useState<Record<number, SceneImage[]>>({});
   const [characterImages, setCharacterImages] = useState<Record<string, CharacterImage>>({});
@@ -76,7 +78,7 @@ export const useImageGeneration = (
     };
   }, []);
 
-  const loadImages = useCallback(async () => {
+  const loadImages = useCallback(async (options: RequestOptions = { silent }) => {
 
     // Allow loading if either chapterId or selectedScriptId is present
     if (!chapterId && !selectedScriptId) {
@@ -100,9 +102,9 @@ export const useImageGeneration = (
     try {
       let response;
       if (chapterId) {
-        response = await userService.getChapterImages(chapterId);
+        response = await userService.getChapterImages(chapterId, options);
       } else if (selectedScriptId) {
-        response = await userService.getScriptImages(selectedScriptId);
+        response = await userService.getScriptImages(selectedScriptId, options);
       } else {
         return; // Should be caught by earlier guard, but safe fallback
       }
@@ -244,7 +246,7 @@ export const useImageGeneration = (
       if (inflightRef.current === requestKey) inflightRef.current = null;
       if (isMountedRef.current) setIsLoading(false);
     }
-  }, [chapterId, selectedScriptId]);
+  }, [chapterId, selectedScriptId, silent]);
 
   // Auto-load images when chapterId or selectedScriptId changes
   useEffect(() => {
@@ -631,11 +633,12 @@ export const useImageGeneration = (
           stopPolling();
 
           // Reload all images from database to get the complete data
-          loadImages();
+          loadImages({ silent: true });
           dispatchCreditsRefresh();
 
           toast.success(`Generated image for Scene ${sceneNumber}`);
         } else if (status.status === 'failed') {
+          dispatchCreditsRefresh(); // refund
           // Update as failed
           setSceneImages((prev) => {
              const sceneKey = Number(sceneNumber);
@@ -815,11 +818,12 @@ export const useImageGeneration = (
           stopPolling();
 
           // Reload all images from database to get the complete data
-          loadImages();
+          loadImages({ silent: true });
           dispatchCreditsRefresh();
 
           toast.success(`Generated image for ${characterName}`);
         } else if (status.status === 'failed') {
+          dispatchCreditsRefresh(); // refund
           // Update as failed
           setCharacterImages((prev) => ({
             ...prev,

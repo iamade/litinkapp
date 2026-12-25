@@ -18,7 +18,7 @@ let modeInflight: Promise<UserMode | null> | null = null;
 async function fetchPreferredMode(): Promise<UserMode | null> {
   if (modeInflight) return modeInflight;
   modeInflight = apiClient
-    .get<{ preferred_mode: UserMode }>('/users/me')
+    .get<{ preferred_mode: UserMode }>('/users/me', { silent: true })
     .then((profile) => profile.preferred_mode || null)
     .catch(() => null)
     .finally(() => {

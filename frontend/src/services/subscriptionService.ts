@@ -125,12 +125,12 @@ export const subscriptionService = {
 
   // Get watermark status for current user
   getWatermarkStatus: async (): Promise<WatermarkStatusResponse> => {
-    return apiClient.get<WatermarkStatusResponse>("/subscriptions/watermark-status");
+    return apiClient.get<WatermarkStatusResponse>("/subscriptions/watermark-status", { silent: true });
   },
 
   // Get download status for current user
   getDownloadStatus: async (): Promise<DownloadStatusResponse> => {
-    return apiClient.get<DownloadStatusResponse>("/subscriptions/download-status");
+    return apiClient.get<DownloadStatusResponse>("/subscriptions/download-status", { silent: true });
   },
 
   // Cancel subscription

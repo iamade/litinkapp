@@ -165,7 +165,8 @@ export const useSavedConsultationFlag = (projectId?: string): boolean => {
 
     apiClient
       .get<{ status: string; consultation?: unknown }>(
-        '/projects/' + projectId + '/consultation/saved'
+        '/projects/' + projectId + '/consultation/saved',
+        { silent: true }
       )
       .then((res) => {
         if (!cancelled) {
@@ -324,7 +325,7 @@ const ProjectView: React.FC = () => {
   const loadProject = async (projectId: string) => {
     try {
       setLoading(true);
-      const data = await projectService.getProject(projectId);
+      const data = await projectService.getProject(projectId, { silent: true });
       setProject(data);
       if (data.artifacts) {
         setArtifacts(data.artifacts);
@@ -450,7 +451,7 @@ const ProjectView: React.FC = () => {
   const {
     sceneImages,
     loadImages,
-  } = useImageGeneration(getActualChapterId(selectedChapter), selectedScriptId || null);
+  } = useImageGeneration(getActualChapterId(selectedChapter), selectedScriptId || null, undefined, { silent: true });
 
   const {
     files,
@@ -458,6 +459,7 @@ const ProjectView: React.FC = () => {
   } = useAudioGeneration({
     chapterId: getActualChapterId(selectedChapter),
     scriptId: selectedScript?.id,
+    silent: true,
   });
 
   // Load scripts when chapter changes
@@ -586,7 +588,7 @@ const ProjectView: React.FC = () => {
       ? selectedShotIds.length
       : Math.max(1, generatedImageUrls.length);
     const requiredCredits = estimateVideoCreditsFromShots(estimatedShotCount, DEFAULT_VIDEO_SECONDS_PER_SHOT);
-    if (creditBalance < requiredCredits) {
+    if (creditBalance !== null && creditBalance < requiredCredits) {
       toast.error(getInsufficientCreditsTooltip(creditBalance, requiredCredits));
       return;
     }
@@ -689,6 +691,7 @@ const ProjectView: React.FC = () => {
       updateProgress("video", "error");
       // KAN-394: merge progress consolidated into video
       stopPolling();
+      dispatchCreditsRefresh(); // refund
       toast.error(generation?.error_message || 'Video generation failed. Please try again.');
     } else if (isVideoGenerating) {
       setVideoStatus("processing");

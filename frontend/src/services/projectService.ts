@@ -1,4 +1,4 @@
-import { apiClient } from "../lib/api";
+import { apiClient, RequestOptions } from "../lib/api";
 
 export type ProjectStatus = "draft" | "generating" | "review" | "completed" | "published";
 
@@ -138,8 +138,8 @@ export const projectService = {
     return await apiClient.get<Project[]>("/projects/");
   },
 
-  getProject: async (id: string) => {
-    return await apiClient.get<Project>(`/projects/${id}`);
+  getProject: async (id: string, options?: RequestOptions) => {
+    return await apiClient.get<Project>(`/projects/${id}`, options);
   },
 
   generateSceneImage: async (
@@ -186,10 +186,12 @@ export const projectService = {
 
   getStoryboardConfig: async (
     chapterId: string,
-    scriptId: string
+    scriptId: string,
+    options?: RequestOptions
   ): Promise<StoryboardConfig> => {
     return await apiClient.get<StoryboardConfig>(
-      `/chapters/${chapterId}/scripts/${scriptId}/storyboard-config`
+      `/chapters/${chapterId}/scripts/${scriptId}/storyboard-config`,
+      options
     );
   },
 

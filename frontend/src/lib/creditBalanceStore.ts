@@ -7,7 +7,8 @@
  * to 6 identical requests. This module owns the balance and the in-flight
  * request, so concurrent readers share one fetch and one cached value.
  *
- * Returned data is unchanged: still `total_credits` (0 when absent).
+ * KAN-228: the fetch is silent (never raises the page overlay) and the balance
+ * is `null` until a fetch succeeds, so a failure never reads as zero credits.
  */
 import { apiClient } from "./api";
 import { CreditBalanceResponse } from "./credits";
@@ -16,9 +17,11 @@ type Listener = () => void;
 
 // NOTE: getSnapshot getters must return primitives so useSyncExternalStore
 // does not re-render forever on a fresh object identity.
-let currentBalance = 0;
+let currentBalance: number | null = null;
 let currentLoading = false;
 let inflight: Promise<void> | null = null;
+let lastStartedAt = 0;
+let invalidationQueued = false;
 
 const listeners = new Set<Listener>();
 
@@ -27,13 +30,15 @@ function notify() {
 }
 
 async function fetchBalance(): Promise<void> {
+  lastStartedAt = Date.now();
   currentLoading = true;
   notify();
   try {
-    const response = await apiClient.get<CreditBalanceResponse>("/credits/balance");
+    const response = await apiClient.get<CreditBalanceResponse>("/credits/balance", { silent: true });
     currentBalance = response.total_credits || 0;
   } catch {
     // Silently fail to avoid noisy toasts in global UI surfaces.
+    // The last loaded balance (or "unknown") stays as it is.
   } finally {
     currentLoading = false;
     notify();
@@ -64,11 +69,32 @@ export const creditBalanceStore = {
     return inflight;
   },
 
+  /** Timer refresh: skip if any consumer already fetched within this interval. */
+  refreshIfOlderThan(maxAgeMs: number) {
+    if (Date.now() - lastStartedAt >= maxAgeMs) void this.refresh();
+  },
+
+  /**
+   * A debit/refund happened. A fetch already in flight may predate it, so wait
+   * for that one and fetch once more. All signals from one tick share it.
+   */
+  invalidate() {
+    if (invalidationQueued) return;
+    invalidationQueued = true;
+    queueMicrotask(async () => {
+      if (inflight) await inflight;
+      invalidationQueued = false;
+      void this.refresh();
+    });
+  },
+
   /** Test-only: drop cached state so call counts start from zero. */
   __resetForTests() {
-    currentBalance = 0;
+    currentBalance = null;
     currentLoading = false;
     inflight = null;
+    lastStartedAt = 0;
+    invalidationQueued = false;
     listeners.clear();
   },
 };

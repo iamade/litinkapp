@@ -15,7 +15,16 @@ export default function Navbar() {
   const location = useLocation();
   const navigate = useNavigate();
   const [isMenuOpen, setIsMenuOpen] = useState(false);
-  const { balance: creditBalance } = useCreditBalance({ enabled: !!user });
+  const { balance: creditBalance, loading: creditsLoading } = useCreditBalance({ enabled: !!user });
+  // KAN-228: unknown is never shown as zero.
+  const creditLabel =
+    creditBalance !== null ? (
+      creditBalance.toLocaleString()
+    ) : creditsLoading ? (
+      <span role="status" aria-label="Loading balance" className="inline-block h-3 w-3 animate-spin rounded-full border-2 border-gray-400 border-t-transparent" />
+    ) : (
+      <span title="Balance unavailable">—</span>
+    );
 
   const handleSignOut = () => {
     logout();
@@ -158,7 +167,7 @@ export default function Navbar() {
 
                 <div className="inline-flex items-center gap-1.5 rounded-full bg-gray-100 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 px-3 py-1.5 text-sm font-semibold text-gray-700 dark:text-gray-200">
                     <span aria-hidden="true">🪙</span>
-                    <span>{creditBalance.toLocaleString()}</span>
+                    <span>{creditLabel}</span>
                   </div>
                   {hasRole(user, "author") && (
                   <Link
@@ -325,7 +334,7 @@ export default function Navbar() {
                   )}
                   <div className="inline-flex items-center gap-1.5 rounded-full bg-gray-100 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 px-3 py-1.5 text-sm font-semibold text-gray-700 dark:text-gray-200">
                     <span aria-hidden="true">🪙</span>
-                    <span>{creditBalance.toLocaleString()}</span>
+                    <span>{creditLabel}</span>
                   </div>
                   {hasRole(user, "author") && (
                     <Link
