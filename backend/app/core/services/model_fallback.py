@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import re
 import time
 from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, List
@@ -15,6 +16,23 @@ from app.core.services.redis import redis_client
 logger = logging.getLogger(__name__)
 
 PROVIDER_COOLDOWN_SECONDS = 60 * 60
+
+# Added by this module (returned error results) and by the ModelsLab adapters.
+_WRAPPER_PREFIX = re.compile(
+    r"^(?:(?:(?:image-to-image|image|tts|sound_effect|music) )?generation failed:\s*)+",
+    re.IGNORECASE,
+)
+# "HTTP <status>: <body>", or a message that opens with the standard reason phrase.
+_STATUS_TEXT_PATTERNS = {
+    status: re.compile(
+        rf"(?:HTTP {status}(?=:|$)|(?:{status} )?(?:{phrases})(?=[.:!]|$))",
+        re.IGNORECASE,
+    )
+    for status, phrases in (
+        (429, "rate limit(?: exceeded| reached)?|too many requests"),
+        (503, "service unavailable"),
+    )
+}
 
 
 class CircuitBreaker:
@@ -98,16 +116,22 @@ class ModelFallbackManager:
 
     @staticmethod
     def _status_code(error: Exception) -> int | None:
-        status_code = getattr(error, "status_code", None)
-        if status_code is None and getattr(error, "response", None) is not None:
-            status_code = getattr(error.response, "status_code", None)
-        if status_code in {429, 503}:
-            return status_code
-        text = str(error).lower()
-        if "429" in text or "rate limit" in text or "too many requests" in text:
-            return 429
-        if "503" in text or "service unavailable" in text:
-            return 503
+        """Return 429/503 when the provider really reported one, else None."""
+        response = getattr(error, "response", None)
+        for status in (
+            getattr(error, "status_code", None),  # OpenAI / Anthropic SDKs
+            getattr(response, "status_code", None),  # httpx-style errors
+            getattr(error, "status", None),  # aiohttp errors
+        ):
+            if isinstance(status, int):
+                # A real status is authoritative: never second-guess it from text.
+                return status if status in {429, 503} else None
+
+        # Text only: the message must *be* the error, not merely mention it.
+        message = _WRAPPER_PREFIX.sub("", str(error).strip())
+        for status, pattern in _STATUS_TEXT_PATTERNS.items():
+            if pattern.match(message):
+                return status
         return None
 
     @staticmethod
