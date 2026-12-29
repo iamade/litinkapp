@@ -45,9 +45,19 @@ const PROJECT = {
   artifacts: [],
   pipeline_steps: [],
 };
+const BOOK = {
+  id: "b1",
+  title: "My Book",
+  book_type: "entertainment",
+  status: "draft",
+  user_id: "u1",
+  chapters: [],
+};
 const DEFAULTS: Array<[string, Reply]> = [
   ["/users/me", { body: USER }],
   ["/credits/balance", { body: { total_credits: 120 } }],
+  ["/plots/books/b1/overview", { status: 404, body: { detail: "Not found" } }],
+  ["/books/b1", { body: BOOK }],
   ["/plots/projects/p1/overview", { status: 404, body: { detail: "Not found" } }],
   ["/projects/p1/consultation/saved", { body: { status: "none" } }],
   ["/projects/p1", { body: PROJECT }],
@@ -179,6 +189,24 @@ describe("KAN-228 plot generation keeps its own indicator", () => {
     expect(spinners()).toBe(1);
     await release("/plots/projects/p1/generate", {
       body: { plot_overview: { logline: "A logline", themes: [], characters: [] } },
+    });
+  });
+});
+
+describe("KAN-228 book plot generation keeps its own indicator", () => {
+  it("shows no global overlay and one inline indicator while the book plot-generation POST runs", async () => {
+    window.history.pushState({}, "", "/book/b1");
+    render(<App />);
+    const button = await screen.findByRole("button", { name: /Generate Plot/i });
+    await tick();
+    holds = ["/plots/books/b1/generate"];
+    fireEvent.click(button);
+    await waitFor(() => expect(screen.getByText("Generating...")).toBeInTheDocument());
+    expect(count("/plots/books/b1/generate")).toBe(1);
+    expect(overlay()).toBeNull();
+    expect(spinners()).toBe(1);
+    await release("/plots/books/b1/generate", {
+      body: { id: "po1", book_id: "b1", logline: "A logline", themes: [], characters: [] },
     });
   });
 });
