@@ -2007,6 +2007,9 @@ async def get_merge_status(
             "is_completed": status == "completed",
             "final_video_url": data.video_url,
             "error_message": data.error_message,
+            # KAN-545: surface the merge record and per-scene lip-sync warnings
+            "merge_operation_id": merge_data.get("merge_operation_id"),
+            "lipsync_warnings": merge_data.get("lipsync_warnings", []),
         }
 
         # Add merge statistics if available
@@ -4878,8 +4881,19 @@ async def determine_next_step_from_database(
 
     has_videos = successful_videos > 0
 
-    # ✅ FIXED: Check for actual final video URL
-    has_merged_video = bool(video_data.get("video_url"))
+    # KAN-545: video_url is pre-set to the FIRST scene clip by video generation
+    # (video_tasks.py, first_video_url), so it alone does not prove a merge ran.
+    # A merge is only complete when the merge wrote merge_data.final_video_url
+    # (or an explicit merge_completed marker). This keeps the retry route aimed
+    # at AUDIO_VIDEO_MERGE after a failed or never-run merge.
+    has_merged_video = bool(
+        (video_data.get("merge_data") or {}).get("final_video_url")
+        or video_data.get("merge_completed")
+        or (
+            video_data.get("video_url")
+            and (video_data.get("merge_data") or {}).get("merge_operation_id")
+        )
+    )
 
     # ✅ FIXED: Check lipsync statistics
     lipsync_data = video_data.get("lipsync_data") or {}
