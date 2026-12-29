@@ -7,6 +7,21 @@ from app.core.logging import get_logger
 from app.auth.schema import UserCreateSchema, UserReadSchema
 from app.api.services.user_auth import user_auth_service
 
+# KAN-569: public sign-up is a self-service endpoint, so the request body is
+# untrusted. It must never carry roles, admin flags, or lifecycle state; those
+# are server-side defaults. Staff privileges are granted only through internal
+# staff paths (seeder / admin tooling), never from the public sign-up payload.
+PUBLIC_SIGNUP_FIELDS = (
+    "email",
+    "password",
+    "confirm_password",
+    "first_name",
+    "middle_name",
+    "last_name",
+    "security_question",
+    "security_answer",
+)
+
 logger = get_logger()
 
 router = APIRouter(prefix="/auth")
@@ -31,8 +46,14 @@ async def register_user(
                 },
             )
 
+        # KAN-569: rebuild the payload from the public allowlist only, so any
+        # roles / is_superuser / lifecycle fields in the body are dropped.
+        safe_user_data = UserCreateSchema(
+            **user_data.model_dump(include=PUBLIC_SIGNUP_FIELDS)
+        )
+
         # Create new user (handles password hashing, activation email, etc.)
-        new_user = await user_auth_service.create_user(user_data, session)
+        new_user = await user_auth_service.create_user(safe_user_data, session)
 
         logger.info(
             f"New user {new_user.email} registered successfully, awaiting activation"
