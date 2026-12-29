@@ -47,6 +47,7 @@ class PiAPIAudioAdapter:
         return await self._try_ladder(
             operation="tts",
             ladder=ladder,
+            voice_id=voice_id,
             call_by_provider={
                 "elevenlabs": lambda model: self._generate_elevenlabs_tts(
                     text=text,
@@ -121,12 +122,24 @@ class PiAPIAudioAdapter:
             },
         )
 
+    @staticmethod
+    def _looks_like_elevenlabs_voice(voice_id: Optional[str]) -> bool:
+        """ElevenLabs voice IDs are 20-char alphanumerics; KAN-439 AAA finding.
+
+        Other providers cannot resolve them, and sending one through used to be
+        reported as a success with a different voice.
+        """
+        if not voice_id or not isinstance(voice_id, str):
+            return False
+        return len(voice_id) == 20 and voice_id.isalnum()
+
     async def _try_ladder(
         self,
         *,
         operation: str,
         ladder: list[str],
         call_by_provider: Dict[str, Callable[[str], Any]],
+        voice_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         attempted_models: list[str] = []
         errors: list[str] = []
@@ -137,6 +150,27 @@ class PiAPIAudioAdapter:
             if provider not in call_by_provider:
                 continue
             if not self._model_matches_operation(provider, provider_model, operation):
+                continue
+
+            if (
+                operation == "tts"
+                and provider != "elevenlabs"
+                and self._looks_like_elevenlabs_voice(voice_id)
+            ):
+                # KAN-439: a stored ElevenLabs voice cannot be honoured here.
+                # Skipping with a named reason is honest; sending it produced a
+                # different voice that was reported as a success.
+                attempted_models.append(model)
+                errors.append(
+                    f"{model}: voice_not_supported (voice {voice_id} is an "
+                    "ElevenLabs voice and this provider cannot use it)"
+                )
+                logger.warning(
+                    "[PiAPI audio adapter] %s skipped for %s: ElevenLabs voice %s",
+                    model,
+                    operation,
+                    voice_id,
+                )
                 continue
 
             attempted_models.append(model)
@@ -186,7 +220,7 @@ class PiAPIAudioAdapter:
                     error,
                 )
 
-        return self._all_failed(operation, errors, attempted_models)
+        return self._all_failed(operation, errors, attempted_models, voice_id)
 
     async def _generate_elevenlabs_tts(
         self,
@@ -412,14 +446,32 @@ class PiAPIAudioAdapter:
         return message
 
     def _all_failed(
-        self, operation: str, errors: list[str], attempted_models: list[str]
+        self,
+        operation: str,
+        errors: list[str],
+        attempted_models: list[str],
+        voice_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        error = "; ".join(errors) if errors else "No supported providers attempted"
+        joined = "; ".join(errors) if errors else "No supported providers attempted"
+        # KAN-439: an unavailable voice is a user-fixable problem, so say that
+        # instead of surfacing the last raw provider error.
+        voice_blocked = operation == "tts" and any(
+            "voice_not_supported" in reason for reason in errors
+        )
+        if voice_blocked:
+            error = (
+                f"The selected voice ({voice_id}) is not available on any provider "
+                "that can run this generation, so no audio was made and no credits "
+                f"were charged. Choose another voice. Details: {joined}"
+            )
+        else:
+            error = joined
         error = self._safe_error(RuntimeError(error))
         logger.error("[PiAPI audio adapter] All %s providers failed: %s", operation, error)
         return {
             "status": "error",
             "error": error,
+            "error_code": "VOICE_UNAVAILABLE" if voice_blocked else "PROVIDERS_FAILED",
             "attempted_models": attempted_models,
         }
 
