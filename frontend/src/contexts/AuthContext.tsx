@@ -77,7 +77,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     const checkUser = async () => {
       try {
         // Just try to get the user. If cookies are valid, it will succeed.
-        const profile = await apiClient.get<User>("/users/me");
+        const profile = await apiClient.get<User>("/users/me", { silent: true }); // ProtectedRoute shows progress
         setUser(profile);
       } catch (error) {
         // If 401, we are not logged in. That's fine.
@@ -91,7 +91,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     // Subscribe to token refreshes (optional now, but good for state sync)
     setOnTokenRefresh(async () => {
       try {
-        const profile = await apiClient.get<User>("/users/me");
+        const profile = await apiClient.get<User>("/users/me", { silent: true });
         setUser(profile);
       } catch {
         setUser(null);
@@ -125,9 +125,10 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     // login 200 → /users/me 401 (cookie not stored yet) → AUTH_EXPIRED → logout clears cookies
     setSuppressAuthExpired(true);
     try {
-      await apiClient.post("/auth/login", { email, password });
+      // AuthPage's button shows progress for login and register.
+      await apiClient.post("/auth/login", { email, password }, { silent: true });
       // After login, cookies are set. Fetch user profile.
-      const profile = await apiClient.get<User>("/users/me");
+      const profile = await apiClient.get<User>("/users/me", { silent: true });
       setUser(profile);
     } finally {
       setSuppressAuthExpired(false);
@@ -155,7 +156,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
       security_question: securityQuestion,
       security_answer: securityAnswer,
       roles,
-    });
+    }, { silent: true });
     // await login(email, password);
   };
 

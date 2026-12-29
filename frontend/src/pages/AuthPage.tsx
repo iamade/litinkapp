@@ -101,7 +101,7 @@ export default function AuthPage() {
       }
       
       try {
-        const user = await apiClient.get<any>("/users/me");
+        const user = await apiClient.get<any>("/users/me", { silent: true });
         if (user.onboarding_completed === false) {
             navigate('/onboarding');
             return;

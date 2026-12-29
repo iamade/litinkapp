@@ -580,7 +580,7 @@ const AudioPanel: React.FC<AudioPanelProps> = ({
       return;
     }
 
-    if (creditBalance < allScenesAudioCost) {
+    if (creditBalance !== null && creditBalance < allScenesAudioCost) {
       openInsufficientCreditsModal(allScenesAudioCost, 'Audio Generation');
       return;
     }
@@ -655,7 +655,7 @@ const AudioPanel: React.FC<AudioPanelProps> = ({
         ? sceneNumbersToGenerate
         : scenes.map((_, i) => i + 1);
       const requiredCredits = effectiveScenes.reduce((total, sceneNum) => total + getSceneAudioCost(sceneNum), 0);
-      if (creditBalance < requiredCredits) {
+      if (creditBalance !== null && creditBalance < requiredCredits) {
         setGeneratingScenesAudio(new Set());
         openInsufficientCreditsModal(requiredCredits, 'Audio Generation');
         return;
@@ -731,7 +731,7 @@ const AudioPanel: React.FC<AudioPanelProps> = ({
           </div>
         </div>
         <p className="mt-2 text-xs text-gray-500 dark:text-gray-400">
-          Estimated audio cost (all scenes): {allScenesAudioCost} credits • Available: {creditBalance}
+          Estimated audio cost (all scenes): {allScenesAudioCost} credits • Available: {creditBalance ?? '—'}
         </p>
       </div>
     );
@@ -982,7 +982,7 @@ const AudioPanel: React.FC<AudioPanelProps> = ({
             }
 
             const requiredCredits = getSceneAudioCost(sceneNum);
-            if (creditBalance < requiredCredits) {
+            if (creditBalance !== null && creditBalance < requiredCredits) {
                 openInsufficientCreditsModal(requiredCredits, 'Audio Generation');
                 return;
             }
@@ -1015,7 +1015,7 @@ const AudioPanel: React.FC<AudioPanelProps> = ({
             }
 
             const requiredCredits = getSceneAudioCost(sceneNum);
-            if (creditBalance < requiredCredits) {
+            if (creditBalance !== null && creditBalance < requiredCredits) {
                 openInsufficientCreditsModal(requiredCredits, 'Audio Generation');
                 return;
             }

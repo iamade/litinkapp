@@ -237,7 +237,7 @@ const ScriptGenerationPanel: React.FC<ScriptGenerationPanelProps> = ({
   // returned the book-pipeline per-1k-token rate (3), which has no charge path for this
   // endpoint, so the UI over-stated the price by one credit.
   const scriptCreditCost = CREDIT_COSTS.SCRIPT;
-  const hasScriptCredits = creditBalance >= scriptCreditCost;
+  const hasScriptCredits = creditBalance === null || creditBalance >= scriptCreditCost;
 
   // KAN-331: Auto-link script character pills to Plot Overview characters on exact name match.
   // A slot counts as unresolved when its id is empty OR not present in the current
@@ -532,7 +532,7 @@ const ScriptGenerationPanel: React.FC<ScriptGenerationPanelProps> = ({
           </button>
       </div>
       <p className="mt-3 text-right text-xs text-gray-500 dark:text-gray-400">
-        Estimated cost: {scriptCreditCost} credit{scriptCreditCost === 1 ? '' : 's'} • Available: {creditBalance}
+        Estimated cost: {scriptCreditCost} credit{scriptCreditCost === 1 ? '' : 's'} • Available: {creditBalance ?? '—'}
       </p>
     </div>
   );

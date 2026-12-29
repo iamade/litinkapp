@@ -261,7 +261,7 @@ class VideoGenerationAPI {
    */
   async getGenerationStatus(videoGenId: string): Promise<VideoGeneration> {
     try {
-      const response = await apiClient.get<VideoGeneration>(`/ai/video-generation-status/${videoGenId}`);
+      const response = await apiClient.get<VideoGeneration>(`/ai/video-generation-status/${videoGenId}`, { silent: true });
       
       // Handle 204 No Content response
       if (!response) {
@@ -303,7 +303,7 @@ class VideoGenerationAPI {
     error: string | null;
     video_url: string | null;
   }> {
-    return apiClient.get(`/ai/video-generation/${videoGenId}/status`);
+    return apiClient.get(`/ai/video-generation/${videoGenId}/status`, { silent: true });
   }
 
   /**
@@ -482,7 +482,7 @@ class VideoGenerationAPI {
     const query = scriptId
       ? `?script_id=${encodeURIComponent(scriptId)}`
       : "";
-    return apiClient.get(`/ai/chapter-video-generations/${chapterId}${query}`);
+    return apiClient.get(`/ai/chapter-video-generations/${chapterId}${query}`, { silent: true });
   }
 
   /**

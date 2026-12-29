@@ -294,7 +294,7 @@ export const StoryboardProvider: React.FC<{ children: ReactNode }> = ({ children
 
         try {
           // Fetch images
-          const imagesRes = await userService.getChapterImages(nextChapterId);
+          const imagesRes = await userService.getChapterImages(nextChapterId, { silent: true });
           if (controller.signal.aborted) return;
 
           const allImages = imagesRes.images || [];
@@ -306,7 +306,7 @@ export const StoryboardProvider: React.FC<{ children: ReactNode }> = ({ children
           // Fetch storyboard config
           let config: { key_scene_images?: Record<string, string>; deselected_images?: string[]; image_order?: Record<string, string[]> } = {};
           try {
-            config = await projectService.getStoryboardConfig(nextChapterId, nextScriptId);
+            config = await projectService.getStoryboardConfig(nextChapterId, nextScriptId, { silent: true });
           } catch {
             // config may not exist yet
           }
@@ -352,7 +352,7 @@ export const StoryboardProvider: React.FC<{ children: ReactNode }> = ({ children
 
           // Fetch audio
           try {
-            const audioRes = await userService.getChapterAudio(nextChapterId, nextScriptId);
+            const audioRes = await userService.getChapterAudio(nextChapterId, nextScriptId, { silent: true });
             if (controller.signal.aborted) return;
             setSceneAudioMap(mapAudioFiles(audioRes?.audio_files ?? [], nextScriptId));
           } catch (audioErr: any) {
@@ -406,7 +406,7 @@ export const StoryboardProvider: React.FC<{ children: ReactNode }> = ({ children
     (async () => {
       try {
         // Fetch images
-        const chapterImagesRes = await userService.getChapterImages(stableSelectedChapterId);
+        const chapterImagesRes = await userService.getChapterImages(stableSelectedChapterId, { silent: true });
         if (controller.signal.aborted) return;
 
         const allImages = chapterImagesRes.images || [];
@@ -414,7 +414,7 @@ export const StoryboardProvider: React.FC<{ children: ReactNode }> = ({ children
         // Fetch storyboard config
         let storyboardConfig: { key_scene_images?: Record<string, string>; deselected_images?: string[]; image_order?: Record<string, string[]> } = {};
         try {
-          storyboardConfig = await projectService.getStoryboardConfig(stableSelectedChapterId, selectedScriptId);
+          storyboardConfig = await projectService.getStoryboardConfig(stableSelectedChapterId, selectedScriptId, { silent: true });
         } catch {
           // config may not exist yet
         }
@@ -464,7 +464,7 @@ export const StoryboardProvider: React.FC<{ children: ReactNode }> = ({ children
 
         // Fetch audio
         try {
-          const audioRes = await userService.getChapterAudio(stableSelectedChapterId, selectedScriptId);
+          const audioRes = await userService.getChapterAudio(stableSelectedChapterId, selectedScriptId, { silent: true });
           if (controller.signal.aborted) return;
           setSceneAudioMap(mapAudioFiles(audioRes?.audio_files ?? [], selectedScriptId));
         } catch (audioErr: any) {

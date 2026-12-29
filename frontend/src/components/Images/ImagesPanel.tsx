@@ -262,7 +262,7 @@ const ImagesPanel: React.FC<ImagesPanelProps> = ({
     lightingMood: 'cinematic'
   } as ImageGenerationOptions);
   const perImageCost = estimateImageCredits(1);
-  const singleImageInsufficientReason = creditBalance < perImageCost
+  const singleImageInsufficientReason = creditBalance !== null && creditBalance < perImageCost
     ? getInsufficientCreditsTooltip(creditBalance, perImageCost)
     : "";
 
@@ -427,7 +427,7 @@ const ImagesPanel: React.FC<ImagesPanelProps> = ({
   const handleUpscaleImage = async (_sceneNumber: number, imageUrl: string) => {
     if (upscalingImages.has(imageUrl)) return;
     const requiredCredits = estimateUpscaleCredits(1);
-    if (creditBalance < requiredCredits) {
+    if (creditBalance !== null && creditBalance < requiredCredits) {
       toast.error(getInsufficientCreditsTooltip(creditBalance, requiredCredits));
       return;
     }
@@ -1038,7 +1038,7 @@ const ImagesPanel: React.FC<ImagesPanelProps> = ({
       return;
     }
 
-    if (creditBalance < allScenesEstimatedCost) {
+    if (creditBalance !== null && creditBalance < allScenesEstimatedCost) {
       openInsufficientCreditsModal(allScenesEstimatedCost, 'Image Generation');
       return;
     }
@@ -1061,7 +1061,7 @@ const ImagesPanel: React.FC<ImagesPanelProps> = ({
     setShowConfirmModal(false);
 
     if (confirmAction === 'scenes') {
-      if (creditBalance < allScenesEstimatedCost) {
+      if (creditBalance !== null && creditBalance < allScenesEstimatedCost) {
         openInsufficientCreditsModal(allScenesEstimatedCost, 'Image Generation');
         return;
       }
@@ -1673,7 +1673,7 @@ const ImagesPanel: React.FC<ImagesPanelProps> = ({
           </div>
         </div>
         <p className="text-xs text-gray-500 dark:text-gray-400">
-          Estimated scene generation cost: {perImageCost} credit per image • Available: {creditBalance}
+          Estimated scene generation cost: {perImageCost} credit per image • Available: {creditBalance ?? '—'}
         </p>
 
         {!scenes.length ? (
@@ -2404,7 +2404,7 @@ const ImagesPanel: React.FC<ImagesPanelProps> = ({
             setSelectedSceneForGeneration(null);
         }}
         onGenerate={(desc: string, charIds: string[]) => {
-            if (creditBalance < perImageCost) {
+            if (creditBalance !== null && creditBalance < perImageCost) {
                 openInsufficientCreditsModal(perImageCost, 'Image Generation');
                 return;
             }

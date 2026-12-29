@@ -53,7 +53,8 @@ export function useCreditBalance(options: UseCreditBalanceOptions = {}) {
   const startInterval = useCallback(() => {
     if (intervalRef.current) return;
     intervalRef.current = window.setInterval(() => {
-      creditBalanceStore.refresh();
+      // 1s of slack absorbs timer jitter.
+      creditBalanceStore.refreshIfOlderThan(refreshIntervalMs - 1000);
     }, refreshIntervalMs);
   }, [refreshIntervalMs]);
 
@@ -65,7 +66,7 @@ export function useCreditBalance(options: UseCreditBalanceOptions = {}) {
     // Coalesced by the store: the burst of CREDITS_REFRESH_EVENT dispatches
     // during a generation collapses into one in-flight request (KAN-436).
     const onRefresh = () => {
-      creditBalanceStore.refresh();
+      creditBalanceStore.invalidate();
     };
 
     const onFocus = () => {

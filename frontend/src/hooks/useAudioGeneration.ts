@@ -1,5 +1,6 @@
 // Migration Note: Legacy AudioAssets interface removed.
 // Now using normalized audio file arrays with scriptId property for consistent filtering.
+import type { RequestOptions } from '../lib/api';
 import { useState, useCallback, useRef, useEffect } from 'react';
 import { userService } from '../services/userService';
 import { dispatchCreditsRefresh } from '../lib/credits';
@@ -41,7 +42,7 @@ type State = {
   error?: string | null;
 };
 
-export function useAudioGeneration({ chapterId, scriptId, versionToken, videoGenerationId }: UseAudioParams) {
+export function useAudioGeneration({ chapterId, scriptId, versionToken, videoGenerationId, silent = false }: UseAudioParams & RequestOptions) {
   const [state, setState] = useState<State>({ files: [], isLoading: false, error: null });
   const [isGenerating, setIsGenerating] = useState(false);
   const inflightRef = useRef<string | null>(null);
@@ -53,7 +54,7 @@ export function useAudioGeneration({ chapterId, scriptId, versionToken, videoGen
     return () => { isMountedRef.current = false; };  // Set to false on unmount
   }, []);
 
-  const loadAudio = useCallback(async () => {
+  const loadAudio = useCallback(async (options: RequestOptions = { silent }) => {
     // Allow fetching with just scriptId if chapterId is not available
     if (!scriptId) {
       setState({ files: [], isLoading: false, error: null });
@@ -79,10 +80,10 @@ export function useAudioGeneration({ chapterId, scriptId, versionToken, videoGen
           response = await (await import('../lib/api')).getAudioForScriptChapter(effectiveChapterId, scriptId);
         } else {
           // fallback to userService - pass scriptId for backend fallback query
-          response = await userService.getChapterAudio(effectiveChapterId, scriptId || undefined);
+          response = await userService.getChapterAudio(effectiveChapterId, scriptId || undefined, options);
         }
       } else {
-        response = await userService.getChapterAudio(effectiveChapterId, scriptId || undefined);
+        response = await userService.getChapterAudio(effectiveChapterId, scriptId || undefined, options);
       }
       
       // Extract audio_files from response (API returns { chapter_id, audio_files, total_count })
@@ -195,7 +196,7 @@ export function useAudioGeneration({ chapterId, scriptId, versionToken, videoGen
     } finally {
       if (inflightRef.current === key) inflightRef.current = null;
     }
-  }, [chapterId, scriptId]);
+  }, [chapterId, scriptId, silent]);
 
   useEffect(() => {
     loadAudio();
@@ -242,13 +243,11 @@ export function useAudioGeneration({ chapterId, scriptId, versionToken, videoGen
         
         if (isCompleted || isFailed) {
           // Refresh files to show newly generated audio
-          await loadAudio();
+          await loadAudio({ silent: true });
           
           // Clear generating state since we're done
           setIsGenerating(false);
-          if (isCompleted) {
-            dispatchCreditsRefresh();
-          }
+          dispatchCreditsRefresh(); // debit on success, refund on failure
           
           if (isFailed) {
             toast.error(statusData.error_message || 'Audio generation failed');

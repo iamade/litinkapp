@@ -468,7 +468,7 @@ const VideoProductionPanel: React.FC<VideoProductionPanelProps> = ({
       blockForMissingAudio(selectedAudioPreflight.missingScenes);
       return;
     }
-    if (creditBalance < selectedVideoCost) {
+    if (creditBalance !== null && creditBalance < selectedVideoCost) {
       openInsufficientCreditsModal(selectedVideoCost);
       return;
     }
@@ -480,7 +480,7 @@ const VideoProductionPanel: React.FC<VideoProductionPanelProps> = ({
       blockForMissingAudio(allAudioPreflight.missingScenes);
       return;
     }
-    if (creditBalance < allVideoCost) {
+    if (creditBalance !== null && creditBalance < allVideoCost) {
       openInsufficientCreditsModal(allVideoCost);
       return;
     }
@@ -626,7 +626,7 @@ const VideoProductionPanel: React.FC<VideoProductionPanelProps> = ({
                 : 'Click checkboxes on shots to select for generation'}
             </span>
             <span className="text-xs text-gray-500 dark:text-gray-400">
-              Est. selected cost: {selectedVideoCost} • Est. all cost: {allVideoCost} • Available: {creditBalance}
+              Est. selected cost: {selectedVideoCost} • Est. all cost: {allVideoCost} • Available: {creditBalance ?? '—'}
             </span>
             {selectedShotIds.length > 0 && (
               <button
