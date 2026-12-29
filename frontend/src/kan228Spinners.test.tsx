@@ -168,6 +168,21 @@ describe("KAN-228 opening a project from the list (full page load)", () => {
   });
 });
 
+describe("KAN-228 plot generation keeps its own indicator", () => {
+  it("shows no global overlay and exactly one indicator while the plot-generation POST runs", async () => {
+    await openLoadedProject();
+    holds = ["/plots/projects/p1/generate"];
+    fireEvent.click(screen.getByRole("button", { name: /Generate Plot Overview/i }));
+    await waitFor(() => expect(screen.getByText("Generating Plot...")).toBeInTheDocument());
+    expect(count("/plots/projects/p1/generate")).toBe(1);
+    expect(overlay()).toBeNull();
+    expect(spinners()).toBe(1);
+    await release("/plots/projects/p1/generate", {
+      body: { plot_overview: { logline: "A logline", themes: [], characters: [] } },
+    });
+  });
+});
+
 describe("KAN-228 balance refresh is a background operation", () => {
   it("initial load uses only a small local indicator, never a zero", async () => {
     holds = ["/credits/balance"];

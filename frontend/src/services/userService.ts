@@ -606,7 +606,8 @@ export const userService = {
         genre: options?.genre,
         tone: options?.tone,
         audience: options?.audience,
-      }
+      },
+      { silent: true } // both plot hooks expose isGenerating
     );
   },
 
@@ -629,7 +630,8 @@ export const userService = {
         tone: options?.tone,
         audience: options?.audience,
         refinement_prompt: options?.refinementPrompt,
-      }
+      },
+      { silent: true } // both plot hooks expose isGenerating
     );
   },
 
