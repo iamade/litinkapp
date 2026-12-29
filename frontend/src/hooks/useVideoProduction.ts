@@ -2,6 +2,7 @@
 import { useState, useCallback, useEffect, useRef } from 'react';
 import { toast } from 'react-hot-toast';
 import { userService } from '../services/userService';
+import { downloadFinalVideo } from '../lib/finalVideoDownload';
 import type {
   VideoProduction,
   VideoScene,
@@ -29,6 +30,8 @@ type UseVideoProductionParams = {
   imageUrls?: string[];
   sceneMetadata?: SceneMetadata[]; // New: scene data with shotType
   audioFiles?: string[];
+  /** KAN-540: generation whose merge result is the finished video. */
+  videoGenerationId?: string | null;
 };
 
 // Legacy hook signature for backward compatibility
@@ -44,7 +47,7 @@ export const useVideoProduction = (props: {
 
 // New reactive hook
 export function useVideoProductionWithParams(params: UseVideoProductionParams) {
-  const { scriptId, versionKey, chapterId, imageUrls = [], sceneMetadata = [], audioFiles = [] } = params;
+  const { scriptId, versionKey, chapterId, imageUrls = [], sceneMetadata = [], audioFiles = [], videoGenerationId = null } = params;
   
   const [videoProduction, setVideoProduction] = useState<VideoProduction | null>(null);
   const [scenes, setScenes] = useState<VideoScene[]>([]);
@@ -199,31 +202,45 @@ export function useVideoProductionWithParams(params: UseVideoProductionParams) {
     return;
   }, []);
 
-  // Download video
-  const downloadVideo = useCallback(async (quality?: 'low' | 'medium' | 'high' | 'ultra') => {
-    if (!videoProduction?.finalVideoUrl) {
+  // Download video - KAN-540: always through the server merge route, which
+  // enforces the plan check, the daily count and the watermark choice.
+  const downloadVideo = useCallback(async (quality?: 'low' | 'medium' | 'high' | 'ultra', options?: { removeWatermark?: boolean }) => {
+    if (!videoProduction?.finalVideoUrl && !videoGenerationId) {
       toast.error('No video available for download');
       return;
     }
 
     try {
-      // For now, just download the existing video
-      // Video processing should be done through the AI generation pipeline
-      const downloadUrl = videoProduction.finalVideoUrl;
+      const filename = `video-${chapterId}-${quality || editorSettings.quality}.${editorSettings.outputFormat}`;
+      const result = await downloadFinalVideo({
+        videoGenerationId,
+        removeWatermark: options?.removeWatermark === true,
+        filename,
+      });
 
-      // Create download link
-      const link = document.createElement('a');
-      link.href = downloadUrl;
-      link.download = `video-${chapterId}-${quality || editorSettings.quality}.${editorSettings.outputFormat}`;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-
-      toast.success('Download started');
+      switch (result.status) {
+        case 'started':
+          toast.success('Download started');
+          return;
+        case 'no-generation':
+          toast.error('This finished video is not linked to a generation yet. Reopen the video tab and try again.');
+          return;
+        case 'missing-merge':
+          toast.error('This video has no server-side merge result to download yet. Use "Create final video" and try again.');
+          return;
+        case 'pending':
+          toast.error('The final video is still being created. Wait for the merge to finish, then download.');
+          return;
+        case 'denied':
+          toast.error(result.message || 'The download was refused.');
+          return;
+        default:
+          toast.error(result.message || 'Failed to download video');
+      }
     } catch (error) {
       toast.error('Failed to download video');
     }
-  }, [videoProduction, chapterId, editorSettings]);
+  }, [videoProduction, videoGenerationId, chapterId, editorSettings]);
 
   // Save production
   const saveProduction = useCallback(async () => {
