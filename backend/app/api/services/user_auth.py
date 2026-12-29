@@ -6,7 +6,7 @@ import uuid
 from fastapi import HTTPException, status
 
 from app.auth.models import User
-from app.auth.schema import AccountStatusSchema, UserCreateSchema
+from app.auth.schema import AccountStatusSchema, RoleChoicesSchema, UserCreateSchema
 from app.auth.utils import (
     generate_password_hash,
     generate_display_name,
@@ -217,7 +217,14 @@ class UserAuthService:
         session: AsyncSession,
     ) -> User:
         user_data_dict = user_data.model_dump(
-            exclude={"confirm_password", "display_name", "is_active", "account_status"}
+            exclude={
+                "confirm_password",
+                "display_name",
+                "is_active",
+                "account_status",
+                "roles",
+                "is_superuser",
+            }
         )
 
         password = user_data_dict.pop("password")
@@ -226,6 +233,9 @@ class UserAuthService:
             hashed_password=generate_password_hash(password),
             is_active=False,
             account_status=AccountStatusSchema.PENDING,
+            # KAN-569: service-level guard; created users are always plain users
+            roles=[RoleChoicesSchema.CREATOR],
+            is_superuser=False,
             **user_data_dict,
         )
 
