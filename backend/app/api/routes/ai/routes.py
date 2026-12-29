@@ -45,6 +45,14 @@ from app.books.models import (
 )
 from app.plots.models import PlotOverview, Character
 from app.auth.models import User
+from app.merges.models import MergeOperation
+
+
+def _enum_value(value):
+    """Plain value of an enum-ish field (str Enum or plain string)."""
+    return getattr(value, "value", value)
+
+
 import time
 
 from app.ai.schemas import (
@@ -1697,6 +1705,97 @@ async def get_video_generation_status(
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/chapter-final-video/{chapter_id}")
+async def get_chapter_final_video(
+    chapter_id: str,
+    script_id: Optional[str] = None,
+    session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_active_user),
+):
+    """KAN-540: state a "Create final video" panel needs for one chapter/script.
+
+    Returns the newest generation plus its merge record, so the Video tab can show
+    the create button, in-flight progress, the failure text (which lists every
+    affected scene) and whether a downloadable final video exists. The download
+    itself stays on KAN-140's route, which re-checks the plan and the watermark
+    rule on every request; no clean or direct storage link is returned here.
+    """
+    try:
+        filters = [
+            VideoGeneration.chapter_id == chapter_id,
+            VideoGeneration.user_id == current_user.id,
+        ]
+        if script_id:
+            filters.append(VideoGeneration.script_id == script_id)
+
+        stmt = select(VideoGeneration).where(*filters).order_by(
+            col(VideoGeneration.created_at).desc()
+        )
+        result = await session.exec(stmt)
+        generations = result.all()
+
+        generation = None
+        for candidate in generations:
+            if is_generation_excluded(candidate.task_meta):
+                continue
+            generation = candidate
+            break
+
+        if not generation:
+            return {
+                "chapter_id": chapter_id,
+                "script_id": script_id,
+                "has_generation": False,
+                "merge_status": None,
+                "can_create": False,
+                "final_video_url": None,
+                "merge_operation_id": None,
+                "error_message": None,
+                "lipsync_warnings": [],
+            }
+
+        merge_data = generation.merge_data or {}
+        merge_status = str(_enum_value(generation.generation_status) or "")
+
+        merge_operation = None
+        merge_stmt = (
+            select(MergeOperation)
+            .where(MergeOperation.video_generation_id == generation.id)
+            .order_by(col(MergeOperation.created_at).desc())
+        )
+        merge_result = await session.exec(merge_stmt)
+        merge_operation = merge_result.first()
+
+        # A generation is only "final" once the merge wrote its own URL
+        # (video_url alone may still be the first raw scene clip, see KAN-545).
+        final_video_url = merge_data.get("final_video_url")
+        merge_operation_id = merge_data.get("merge_operation_id") or (
+            str(merge_operation.id) if merge_operation else None
+        )
+
+        return {
+            "chapter_id": chapter_id,
+            "script_id": script_id,
+            "video_generation_id": str(generation.id),
+            "has_generation": True,
+            "merge_status": merge_status,
+            "merge_operation_status": (
+                merge_operation.merge_status if merge_operation else None
+            ),
+            "can_create": bool(generation.video_data and generation.video_data.get("scene_videos")),
+            "is_merging": merge_status in ("merging_audio", "merging"),
+            "is_completed": bool(final_video_url),
+            "final_video_url": final_video_url,
+            "merge_operation_id": merge_operation_id,
+            "error_message": generation.error_message,
+            "lipsync_warnings": merge_data.get("lipsync_warnings", []),
+            "merge_statistics": merge_data.get("merge_statistics", {}),
+        }
+    except Exception as e:
+        print(f"[KAN-540] chapter-final-video failed: {e}")
+        raise HTTPException(status_code=500, detail="Could not read final video state")
 
 
 @router.get("/chapter-video-generations/{chapter_id}")

@@ -4,7 +4,6 @@ import { toast } from 'react-hot-toast';
 import {
   Video,
   Download,
-  RefreshCw,
   Film,
   Monitor,
   AlertTriangle
@@ -26,6 +25,7 @@ import {
   WatermarkStatusResponse,
   DownloadStatusResponse
 } from '../../services/subscriptionService';
+import { userService, type MergeStatusResult } from '../../services/userService';
 
 interface SceneDescription {
   scene_number: number;
@@ -227,6 +227,20 @@ const VideoProductionPanel: React.FC<VideoProductionPanelProps> = ({
     [filteredSceneData]
   );
 
+  // KAN-540: the generation whose merge result is this script's finished video.
+  // ProjectView passes generations newest-first for the active script only.
+  const latestGenerationForScript = React.useMemo<{ id: string; script_id?: string } | null>(() => {
+    if (!videoGenerations || videoGenerations.length === 0) return null;
+    const withId = videoGenerations.filter(
+      (gen): gen is { id: string; script_id?: string; [key: string]: unknown } => !!gen && !!gen.id
+    );
+    if (!withId.length) return null;
+    const activeScriptId = selectedScript?.id;
+    return (
+      withId.find(gen => !activeScriptId || gen.script_id === activeScriptId) || withId[0]
+    );
+  }, [videoGenerations, selectedScript?.id]);
+
   // Move hooks before any conditional returns
   const {
     videoProduction,
@@ -240,14 +254,14 @@ const VideoProductionPanel: React.FC<VideoProductionPanelProps> = ({
     reorderScenes,
     addTransition,
     updateEditorSettings,
-    processWithFFmpeg,
     downloadVideo,
   } = useVideoProduction({
     chapterId,
     scriptId: selectedScriptId || undefined,
     imageUrls: filteredImageUrls,
     sceneMetadata: filteredSceneData, // Pass scene data with shotType/shotIndex
-    audioFiles
+    audioFiles,
+    videoGenerationId: latestGenerationForScript?.id || null
   });
 
   // Enrich scenes with generation status and video URLs from videoGenerations
@@ -463,6 +477,147 @@ const VideoProductionPanel: React.FC<VideoProductionPanelProps> = ({
     return `${remaining}/${limitText} downloads remaining today (${used} used)`;
   }, [downloadStatus]);
 
+  // ------------------------------------------------------------------
+  // KAN-540: "Create final video" (audio+video merge) for the selected script.
+  // The panel never merges locally: it asks the server to run/retry the merge
+  // and polls GET /ai/merge-status/{id} until the result is usable.
+  // ------------------------------------------------------------------
+  const MERGE_POLL_INTERVAL_MS = 3000;
+  const MERGE_POLL_TIMEOUT_MS = 10 * 60 * 1000;
+
+  const [mergeStatus, setMergeStatus] = useState<MergeStatusResult | null>(null);
+  // generation id discovered from the chapter endpoint when no prop supplies one
+  const [chapterGenerationId, setChapterGenerationId] = useState<string | null>(null);
+  const [isStartingMerge, setIsStartingMerge] = useState(false);
+  const [isMergePolling, setIsMergePolling] = useState(false);
+  const [mergePollTimedOut, setMergePollTimedOut] = useState(false);
+  const mergePollRef = React.useRef<{ cancelled: boolean; timer: number | null }>({ cancelled: false, timer: null });
+
+  const stopMergePolling = React.useCallback(() => {
+    mergePollRef.current.cancelled = true;
+    if (mergePollRef.current.timer !== null) {
+      window.clearTimeout(mergePollRef.current.timer);
+      mergePollRef.current.timer = null;
+    }
+    setIsMergePolling(false);
+  }, []);
+
+  useEffect(() => () => stopMergePolling(), [stopMergePolling]);
+
+  const latestGenerationId: string | null =
+    latestGenerationForScript?.id || chapterGenerationId || null;
+  const hasFinishedMerge = !!(mergeStatus?.is_completed && mergeStatus?.merge_operation_id);
+
+  // Read the current merge status for the latest generation, or for the
+  // chapter/script when the panel was opened without a generation id
+  // (KAN-540: this is the case where no Download button ever appeared).
+  useEffect(() => {
+    let active = true;
+
+    const apply = (status: any) => {
+      if (!active || !status) return;
+      setMergeStatus(status);
+      if (status.video_generation_id) setChapterGenerationId(status.video_generation_id);
+    };
+
+    if (latestGenerationId) {
+      userService
+        .getLatestMergeForGeneration(latestGenerationId)
+        .then(apply)
+        .catch(() => { if (active) setMergeStatus(null); });
+    } else if (chapterId) {
+      userService
+        .getChapterFinalVideo(chapterId, selectedScriptId || undefined)
+        .then((data: any) => { if (data?.has_generation) apply(data); else if (active) setMergeStatus(null); })
+        .catch(() => { if (active) setMergeStatus(null); });
+    } else {
+      setMergeStatus(null);
+    }
+
+    return () => { active = false; };
+  }, [latestGenerationId, chapterId, selectedScriptId]);
+
+  const pollMergeStatus = React.useCallback(async (videoGenerationId: string) => {
+    stopMergePolling();
+    mergePollRef.current = { cancelled: false, timer: null };
+    setIsMergePolling(true);
+    setMergePollTimedOut(false);
+    const startedAt = Date.now();
+
+    const tick = async (): Promise<void> => {
+      if (mergePollRef.current.cancelled) return;
+      try {
+        const status = await userService.getLatestMergeForGeneration(videoGenerationId);
+        if (mergePollRef.current.cancelled) return;
+        setMergeStatus(status);
+        if (status?.is_completed || String(status?.merge_status || '') === 'failed') {
+          stopMergePolling();
+          return;
+        }
+      } catch {
+        if (mergePollRef.current.cancelled) return;
+      }
+
+      if (mergePollRef.current.cancelled) return;
+      if (Date.now() - startedAt > MERGE_POLL_TIMEOUT_MS) {
+        stopMergePolling();
+        setMergePollTimedOut(true);
+        return;
+      }
+
+      mergePollRef.current.timer = window.setTimeout(() => { void tick(); }, MERGE_POLL_INTERVAL_MS);
+    };
+
+    await tick();
+  }, [stopMergePolling, MERGE_POLL_TIMEOUT_MS, MERGE_POLL_INTERVAL_MS]);
+
+  const handleCreateFinalVideo = async () => {
+    if (!latestGenerationId) {
+      toast.error('Generate scene videos first, then create the final video.');
+      return;
+    }
+
+    setIsStartingMerge(true);
+    setMergePollTimedOut(false);
+    try {
+      await userService.startFinalVideoMerge(latestGenerationId);
+      await pollMergeStatus(latestGenerationId);
+    } catch (error) {
+      toast.error(
+        error instanceof Error && error.message
+          ? error.message
+          : 'Could not start the final video. Please try again.'
+      );
+    } finally {
+      setIsStartingMerge(false);
+    }
+  };
+
+  const mergeStats = mergeStatus?.merge_statistics || {};
+  const mergedScenesText = React.useMemo(() => {
+    const merged = mergeStats.total_scenes_merged ?? mergeStats.scenes_merged;
+    if (typeof merged !== 'number' || merged <= 0) return null;
+    const total = enrichedScenes.length;
+    return total > 0 ? `${merged}/${total} scenes` : `${merged} scenes`;
+  }, [mergeStats.total_scenes_merged, mergeStats.scenes_merged, enrichedScenes.length]);
+
+  const mergeStatusText = (mergeStatus?.merge_status || '').toLowerCase();
+  const isMergeFailed = mergeStatusText === 'failed';
+  const isMergeActive = isStartingMerge || isMergePolling || mergeStatusText === 'merging_audio' || mergeStatusText === 'merging' || mergeStatusText === 'applying_lipsync' || mergeStatusText === 'retrying';
+
+  const lipsyncWarnings = React.useMemo(() => {
+    const warnings = mergeStatus?.lipsync_warnings;
+    if (!Array.isArray(warnings)) return [] as string[];
+    return warnings.filter((warning): warning is string => typeof warning === 'string' && warning.trim().length > 0);
+  }, [mergeStatus?.lipsync_warnings]);
+
+  // A failed merge stays retryable: the server re-runs from the merge step.
+  const canCreateFinalVideo = !!latestGenerationId && !hasFinishedMerge && !isMergeActive;
+  const showCreateFinalVideoBlock = !!latestGenerationId && (!hasFinishedMerge || isMergeActive || isMergeFailed);
+  const canRemoveWatermark = watermarkStatus?.can_remove_watermark === true;
+
+
+
   const handleGenerateSelected = () => {
     if (!selectedAudioPreflight.ok) {
       blockForMissingAudio(selectedAudioPreflight.missingScenes);
@@ -570,8 +725,7 @@ const VideoProductionPanel: React.FC<VideoProductionPanelProps> = ({
     setSelectedSceneIndex(index >= 0 ? index : 0);
   };
 
-
-  const handleDownload = async (quality?: DownloadQuality) => {
+  const handleDownload = async (quality?: DownloadQuality, options?: { removeWatermark?: boolean }) => {
     if (!canDownload) {
       toast.error(`Daily download limit reached. Upgrade to ${nextTierForDownloads} for more downloads.`);
       return;
@@ -582,7 +736,10 @@ const VideoProductionPanel: React.FC<VideoProductionPanelProps> = ({
       return;
     }
 
-    await downloadVideo(quality);
+    // KAN-540: only ask the server for the clean master when the plan already
+    // allows it; the server would answer 403 for Free tier.
+    const removeWatermark = options?.removeWatermark === true && canRemoveWatermark;
+    await downloadVideo(quality, { removeWatermark });
     await refreshDownloadStatus();
   };
 
@@ -804,7 +961,66 @@ const VideoProductionPanel: React.FC<VideoProductionPanelProps> = ({
       </div>
 
       {/* Video Info & Actions */}
-      {videoProduction?.finalVideoUrl && (
+      {/* KAN-540: create the finished video (server-side audio+video merge) */}
+      {showCreateFinalVideoBlock && (
+        <div className="bg-white dark:bg-gray-900 rounded-lg shadow-sm border dark:border-gray-700 p-6">
+          <div className="flex items-start justify-between gap-4">
+            <div>
+              <h4 className="text-lg font-semibold text-gray-900 dark:text-gray-100">
+                Final video
+              </h4>
+              <p className="mt-1 text-sm text-gray-600 dark:text-gray-400">
+                Joins the generated scene clips and the scene audio into one downloadable video for this script.
+              </p>
+              <p className="mt-2 text-sm text-amber-800 dark:text-amber-200 bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 rounded px-3 py-2">
+                Music and sound effects are not included yet. The finished video only contains the scene visuals and the spoken audio.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={handleCreateFinalVideo}
+              disabled={!canCreateFinalVideo}
+              className="flex items-center space-x-2 px-4 py-2 bg-purple-600 text-white rounded-lg hover:bg-purple-700 disabled:opacity-60 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
+            >
+              <Film className="w-4 h-4" />
+              <span>
+                {isMergeActive
+                  ? 'Creating final video...'
+                  : isMergeFailed
+                    ? 'Retry create final video'
+                    : 'Create final video'}
+              </span>
+            </button>
+          </div>
+
+          {isMergeActive && (
+            <p className="mt-3 text-sm text-gray-700 dark:text-gray-300">
+              Merging...{mergedScenesText ? ` ${mergedScenesText} done.` : ''}
+            </p>
+          )}
+
+          {mergePollTimedOut && (
+            <p className="mt-3 text-sm text-amber-700">
+              The merge is taking longer than 10 minutes. Check again later or retry creating the final video.
+            </p>
+          )}
+
+          {isMergeFailed && (
+            <div className="mt-3 rounded border border-red-200 dark:border-red-800 bg-red-50 dark:bg-red-900/20 p-3 text-sm text-red-800 dark:text-red-200">
+              <div className="flex items-center gap-2 font-semibold mb-1">
+                <AlertTriangle className="w-4 h-4" />
+                The final video could not be created.
+              </div>
+              <p>
+                {mergeStatus?.error_message ||
+                  'The server did not report a reason. Check the scene audio and try again.'}
+              </p>
+            </div>
+          )}
+        </div>
+      )}
+
+      {hasFinishedMerge && mergeStatus?.final_video_url && (
         <div className="bg-white rounded-lg shadow-sm border p-6">
           <div className="flex items-center justify-between mb-4">
             <div>
@@ -817,23 +1033,9 @@ const VideoProductionPanel: React.FC<VideoProductionPanelProps> = ({
                 <span>Resolution: {editorSettings.resolution}</span>
                 <span>•</span>
                 <span>Format: {editorSettings.outputFormat.toUpperCase()}</span>
-                {videoProduction.metadata?.fileSize && (
-                  <>
-                    <span>•</span>
-                    <span>Size: {(videoProduction.metadata.fileSize / 1024 / 1024).toFixed(2)} MB</span>
-                  </>
-                )}
               </div>
             </div>
             <div className="flex items-center space-x-2">
-              <button
-                onClick={() => processWithFFmpeg()}
-                disabled={controlsDisabled}
-                className="flex items-center space-x-2 px-3 py-1 bg-blue-600 text-white rounded text-sm hover:bg-blue-700 disabled:bg-gray-400"
-              >
-                <RefreshCw className="w-3 h-3" />
-                <span>Reprocess</span>
-              </button>
               <div className="relative group">
                 <button
                   disabled={controlsDisabled || downloadLimitReached || allowedQualities.length === 0}
@@ -853,6 +1055,14 @@ const VideoProductionPanel: React.FC<VideoProductionPanelProps> = ({
                         {option.label}
                       </button>
                     ))}
+                    {canRemoveWatermark && (
+                      <button
+                        onClick={() => handleDownload(allowedQualities[allowedQualities.length - 1]?.quality, { removeWatermark: true })}
+                        className="block w-full text-left px-4 py-2 text-sm hover:bg-gray-50 border-t"
+                      >
+                        Download without watermark
+                      </button>
+                    )}
                   </div>
                 )}
               </div>
@@ -880,21 +1090,30 @@ const VideoProductionPanel: React.FC<VideoProductionPanelProps> = ({
             </div>
           )}
 
+          {lipsyncWarnings.length > 0 && (
+            <div className="mb-3 rounded border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-900/20 p-3 text-xs text-amber-800 dark:text-amber-200">
+              <div className="flex items-center gap-2 font-semibold mb-1">
+                <AlertTriangle className="w-4 h-4" /> Some scenes could not be lip-synced.
+              </div>
+              <p>{lipsyncWarnings.join(', ')} — the video was still rendered for these scenes.</p>
+            </div>
+          )}
+
           <div className="relative">
             {shouldShowWatermarkBadge && (
               <span className="absolute top-3 left-3 z-10 px-2 py-1 text-xs font-semibold rounded bg-black/75 text-white">
                 Watermarked
               </span>
             )}
+            {/* Preview stays on the watermarked/public URL, never the clean download route. */}
             <video
-              src={videoProduction.finalVideoUrl}
+              src={mergeStatus?.final_video_url || videoProduction?.finalVideoUrl || undefined}
               controls
               className="w-full rounded-lg"
             />
           </div>
         </div>
       )}
-
       {/* Empty State */}
       {!enrichedScenes.length && !isLoading && (
         <div className="bg-gray-50 rounded-lg p-12 text-center">

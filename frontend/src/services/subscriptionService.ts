@@ -84,6 +84,8 @@ export interface SubscriptionCancelResponse {
 export interface WatermarkStatusResponse {
   tier: "free" | "basic" | "pro" | "premium" | "professional" | "enterprise";
   has_watermark: boolean;
+  /** KAN-540: paid tiers may request the clean download; Free tier may not. */
+  can_remove_watermark?: boolean;
   upgrade_tier?: "basic" | "pro" | "premium" | "professional" | "enterprise";
 }
 

@@ -189,6 +189,36 @@ interface ImageGenerationQueuedResponse {
   record_id?: string;
 }
 
+export interface MergeStatusResult {
+  video_generation_id: string;
+  merge_status: string | null;
+  is_merging: boolean;
+  is_completed: boolean;
+  final_video_url?: string | null;
+  error_message?: string | null;
+  /** KAN-545: MergeOperation row used by the server download route. */
+  merge_operation_id?: string | null;
+  /** KAN-545: scenes whose speech was complete but could not be lip-synced. */
+  lipsync_warnings?: string[];
+  merge_statistics?: {
+    total_scenes_merged?: number;
+    scenes_merged?: number;
+    scenes_with_audio?: number;
+    silent_scenes?: number;
+    total_duration?: number;
+    [key: string]: unknown;
+  };
+  processing_details?: Record<string, unknown>;
+}
+
+export interface MergeStartResult {
+  message: string;
+  video_generation_id: string;
+  retry_step: string;
+  task_id?: string | null;
+  new_status?: string;
+}
+
 export const userService = {
   getProfile: async (): Promise<UserProfile> => {
     return apiClient.get<UserProfile>("/users/me");
@@ -798,6 +828,18 @@ export const userService = {
 
   // Add these methods to userService.ts
 
+  /**
+   * KAN-540: merge state for one chapter/script without changing the panel props.
+   * Returns the newest generation's merge status, final video URL and the merge
+   * record id the download route needs. The download itself always goes through
+   * the server route, which re-checks the plan and the watermark rule.
+   */
+  async getChapterFinalVideo(chapterId: string, scriptId?: string) {
+    return apiClient.get('/ai/chapter-final-video/' + chapterId, {
+      params: scriptId ? { script_id: scriptId } : undefined,
+    });
+  },
+
   async getVideoProduction(chapterId: string) {
     // Mock implementation - returns null for new productions
     return Promise.resolve(null);
@@ -885,6 +927,32 @@ export const userService = {
     return apiClient.patch(`/chapters/${chapterId}/audio/${audioId}/reassign`, {
       shot_index: shotIndex,
     });
+  },
+
+  // KAN-540: final video (audio+video merge) helpers.
+  // The merge itself, the download limit and the watermark choice are all
+  // enforced server-side; the client only asks for the merge and then reads
+  // the server route for the download.
+
+  getLatestMergeForGeneration: (videoGenerationId: string): Promise<MergeStatusResult> => {
+    return apiClient.get<MergeStatusResult>(`/ai/merge-status/${videoGenerationId}`, { silent: true });
+  },
+
+  startFinalVideoMerge: (videoGenerationId: string): Promise<MergeStartResult> => {
+    return apiClient.post<MergeStartResult>(`/ai/retry-generation/${videoGenerationId}`, {
+      retry_from_step: 'audio_video_merge',
+    });
+  },
+
+  /**
+   * Server download route for a completed merge.
+   * Streams the file with Content-Disposition: attachment and enforces the
+   * plan check, the daily count and the watermark rule itself.
+   * Never point <video src> at this URL.
+   */
+  getFinalVideoDownloadUrl: (mergeId: string, removeWatermark = false): string => {
+    const params = new URLSearchParams({ remove_watermark: String(removeWatermark) });
+    return `/merge/${mergeId}/download?${params.toString()}`;
   },
 
 };
