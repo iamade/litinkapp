@@ -9,8 +9,10 @@ from app.core.database import async_session, engine
 from app.core.services.file import FileService
 from app.core.services.watermark import apply_watermark, check_has_watermark, apply_watermark_sync
 import json
+import re
 from app.merges.schemas import MergeQualityTier, FFmpegParameters, MergeInputFile
-from app.videos.models import VideoGeneration, VideoSegment
+from app.videos.models import VideoGeneration, VideoSegment, AudioGeneration
+from app.merges.models import MergeOperation
 from sqlmodel import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import text
@@ -181,23 +183,421 @@ def get_quality_settings(
     return settings
 
 
-@celery_app.task(bind=True)
-def merge_audio_video_for_generation(self, video_generation_id: str):
-    """Main task to merge audio and video for a video generation"""
-    return asyncio.run(async_merge_audio_video_for_generation(video_generation_id))
+class NotReadyForMergeError(Exception):
+    """Raised when the generation has no clips to merge (not a speech failure)."""
+
+
+class MissingSpeechError(Exception):
+    """Raised when scripted speech is incomplete so no video may be produced (KAN-545)."""
+
+    def __init__(self, failures: List[str], missing_details: Optional[Dict[int, Dict[str, int]]] = None):
+        self.failures = list(failures or [])
+        self.missing_details = missing_details or {}
+        message = "Missing scripted speech, merge aborted: " + "; ".join(self.failures)
+        super().__init__(message)
+
+
+SCRIPTED_AUDIO_TYPES = ("narrator", "character")
+
+
+def _enum_value(value):
+    """Return the plain value of an enum-ish field (str Enum or plain string)."""
+    return getattr(value, "value", value)
+
+
+def normalize_scene_number(value) -> Optional[int]:
+    """Map 'scene_1', 'scene_1.1', 1, '1', 1.0 to 1. Anything else -> None."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, float):
+        if not value.is_integer():
+            return None
+        number = int(value)
+        return number if number > 0 else None
+    if isinstance(value, str):
+        match = re.match(r"^\s*(?:scene[_\-\s]*)?(\d+)(?:\.\d+)?\s*$", value, re.IGNORECASE)
+        if not match:
+            return None
+        number = int(match.group(1))
+        return number if number > 0 else None
+    return None
+
+
+def _speech_sort_key(line: Dict[str, Any]):
+    line_number = line.get("line_number")
+    sequence_order = line.get("sequence_order")
+    return (
+        line_number if isinstance(line_number, int) else 10 ** 6,
+        sequence_order if isinstance(sequence_order, int) else 10 ** 6,
+    )
+
+
+async def collect_scene_speech(session, video_gen) -> Dict[int, List[dict]]:
+    """Collect every scripted speech line per scene number (KAN-545).
+
+    Source of truth: AudioGeneration rows for this generation (narrator/character, any
+    status). Rows that are not 'completed' or have no audio_url stay in the list marked
+    as missing so pre-flight can report them. Falls back to video_gen.audio_files only
+    when no AudioGeneration rows exist for the generation.
+    """
+    speech: Dict[int, List[dict]] = {}
+    generation_id = getattr(video_gen, "id", None)
+    rows: List[Any] = []
+
+    try:
+        gen_uuid = generation_id if isinstance(generation_id, uuid.UUID) else uuid.UUID(str(generation_id))
+        statement = select(AudioGeneration).where(AudioGeneration.video_generation_id == gen_uuid)
+        result = await session.exec(statement)
+        rows = list(result.all() or [])
+    except Exception as exc:
+        print(f"[KAN-545] Could not load AudioGeneration rows: {exc}")
+        rows = []
+
+    scripted_rows = [
+        row for row in rows if _enum_value(getattr(row, "audio_type", None)) in SCRIPTED_AUDIO_TYPES
+    ]
+
+    if scripted_rows:
+        for index, row in enumerate(scripted_rows):
+            metadata = getattr(row, "audio_metadata", None) or {}
+            if not isinstance(metadata, dict):
+                metadata = {}
+
+            scene_number = normalize_scene_number(getattr(row, "scene_id", None))
+            if scene_number is None:
+                scene_number = normalize_scene_number(metadata.get("scene"))
+            if scene_number is None:
+                print(f"[KAN-545] Skipping audio row {getattr(row, 'id', None)} without a scene")
+                continue
+
+            line_number = metadata.get("line_number")
+            try:
+                line_number = int(line_number)
+            except (TypeError, ValueError):
+                line_number = index + 1
+
+            sequence_order = getattr(row, "sequence_order", None)
+            try:
+                sequence_order = int(sequence_order)
+            except (TypeError, ValueError):
+                sequence_order = index + 1
+
+            audio_url = getattr(row, "audio_url", None)
+            status = str(getattr(row, "status", None) or "").lower()
+            missing = bool(not audio_url or status != "completed")
+
+            speech.setdefault(scene_number, []).append(
+                {
+                    "audio_url": audio_url,
+                    "text": getattr(row, "text_content", None),
+                    "line_number": line_number,
+                    "sequence_order": sequence_order,
+                    "speaker": getattr(row, "character_name", None)
+                    or _enum_value(getattr(row, "audio_type", None)),
+                    "missing": missing,
+                    "status": status,
+                    "source": "audio_generations",
+                }
+            )
+    else:
+        audio_files = getattr(video_gen, "audio_files", None) or {}
+        for audio_type, key in (("narrator", "narrator"), ("character", "characters")):
+            for index, item in enumerate(audio_files.get(key) or []):
+                if not isinstance(item, dict):
+                    continue
+                metadata = item.get("metadata") or item.get("audio_metadata") or {}
+                if not isinstance(metadata, dict):
+                    metadata = {}
+
+                scene_number = None
+                for candidate in (
+                    item.get("scene"),
+                    item.get("scene_number"),
+                    metadata.get("scene"),
+                    item.get("scene_id"),
+                ):
+                    scene_number = normalize_scene_number(candidate)
+                    if scene_number is not None:
+                        break
+                if scene_number is None:
+                    continue
+
+                line_number = item.get("line_number", metadata.get("line_number"))
+                try:
+                    line_number = int(line_number)
+                except (TypeError, ValueError):
+                    line_number = index + 1
+                sequence_order = item.get("sequence_order", index + 1)
+                try:
+                    sequence_order = int(sequence_order)
+                except (TypeError, ValueError):
+                    sequence_order = index + 1
+
+                audio_url = item.get("audio_url")
+                speech.setdefault(scene_number, []).append(
+                    {
+                        "audio_url": audio_url,
+                        "text": item.get("text") or item.get("text_content"),
+                        "line_number": line_number,
+                        "sequence_order": sequence_order,
+                        "speaker": item.get("character_name") or item.get("speaker") or audio_type,
+                        "missing": bool(not audio_url),
+                        "status": "completed" if audio_url else "missing",
+                        "source": "audio_files",
+                    }
+                )
+        if speech:
+            print(f"[KAN-545] Speech source: video_gen.audio_files fallback ({sum(len(v) for v in speech.values())} lines)")
+
+    for scene_number, lines in speech.items():
+        lines.sort(key=_speech_sort_key)
+
+    print(
+        f"[KAN-545] Collected {sum(len(v) for v in speech.values())} scripted lines across {len(speech)} scenes"
+    )
+    return speech
+
+
+def group_scene_clips(scene_videos: List[Dict[str, Any]]) -> Dict[int, List[Dict[str, Any]]]:
+    """Group scene clip dicts by normalized scene number, ordered by (shot_index, input order)."""
+    grouped: Dict[int, List[Dict[str, Any]]] = {}
+    for index, video in enumerate(scene_videos or []):
+        if not isinstance(video, dict) or not video.get("video_url"):
+            continue
+        scene_number = normalize_scene_number(video.get("scene_number"))
+        if scene_number is None:
+            scene_number = normalize_scene_number(video.get("scene_id"))
+        if scene_number is None:
+            print(f"[KAN-545] Skipping clip without a usable scene number: {video.get('scene_id')}")
+            continue
+        shot_index = video.get("shot_index")
+        try:
+            shot_index = int(shot_index)
+        except (TypeError, ValueError):
+            shot_index = index
+        entry = dict(video)
+        entry["_order"] = (shot_index, index)
+        grouped.setdefault(scene_number, []).append(entry)
+
+    for clips in grouped.values():
+        clips.sort(key=lambda clip: clip["_order"])
+    return grouped
+
+
+def preflight_check_scenes(scene_videos: List[Dict[str, Any]], speech: Dict[int, List[dict]]) -> List[str]:
+    """Return one human readable failure per affected scene; empty list means all good."""
+    grouped = group_scene_clips(scene_videos)
+    failures: List[str] = []
+    for scene_number in sorted(speech or {}):
+        lines = speech[scene_number] or []
+        if not lines:
+            continue
+        if scene_number not in grouped:
+            failures.append(f"scene_{scene_number} (no clip)")
+            continue
+        missing_flag = [line for line in lines if line.get("missing")]
+        if missing_flag:
+            failures.append(
+                f"scene_{scene_number} ({len(missing_flag)}/{len(lines)} lines missing)"
+            )
+            continue
+        total = len(lines)
+        present = len([line for line in lines if not line.get("missing") and line.get("audio_url")])
+        if present < total:
+            failures.append(f"scene_{scene_number} ({total - present}/{total} lines missing)")
+    return failures
+
+
+def collect_lipsync_warnings(video_gen, speech: Dict[int, List[dict]]) -> List[str]:
+    """Scenes with complete speech but no lip-sync, recorded so the video still renders."""
+    data = getattr(video_gen, "lipsync_data", None) or {}
+    entries = data.get("lip_synced_scenes") if isinstance(data, dict) else None
+    if not entries:
+        return []
+
+    warnings: List[str] = []
+    for scene_number in sorted(speech or {}):
+        lines = speech[scene_number] or []
+        if not lines:
+            continue
+        if any(line.get("missing") or not line.get("audio_url") for line in lines):
+            continue
+        matched = [
+            entry
+            for entry in entries
+            if isinstance(entry, dict) and normalize_scene_number(entry.get("scene_id")) == scene_number
+        ]
+        if not matched:
+            continue
+        if not any(bool(entry.get("has_lipsync")) for entry in matched):
+            warnings.append(f"scene_{scene_number}")
+    return warnings
+
+
+def probe_media_duration(path: str) -> float:
+    """Duration in seconds via ffprobe (format first, then streams). 0.0 if unknown."""
+    probes = (
+        ["-show_entries", "format=duration"],
+        ["-select_streams", "v:0", "-show_entries", "stream=duration"],
+        ["-select_streams", "a:0", "-show_entries", "stream=duration"],
+    )
+    for probe in probes:
+        try:
+            cmd = ["ffprobe", "-v", "error", *probe, "-of", "default=noprint_wrappers=1:nokey=1", path]
+            result = subprocess.run(cmd, capture_output=True, text=True)
+            if result.returncode != 0:
+                continue
+            for raw in (result.stdout or "").strip().splitlines():
+                value = raw.strip()
+                if not value or value == "N/A":
+                    continue
+                duration = float(value)
+                if duration > 0:
+                    return duration
+        except Exception:
+            continue
+    return 0.0
+
+
+def probe_video_geometry(path: str, default: Tuple[int, int, float] = (1280, 720, 30.0)) -> Tuple[int, int, float]:
+    """Return (width, height, fps) for a video file, even dimensions."""
+    try:
+        cmd = [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height,r_frame_rate",
+            "-of",
+            "csv=p=0",
+            path,
+        ]
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        if result.returncode == 0 and (result.stdout or "").strip():
+            parts = (result.stdout or "").strip().split(",")
+            width = int(float(parts[0]))
+            height = int(float(parts[1]))
+            fps = default[2]
+            if len(parts) > 2 and parts[2] and parts[2] != "0/0":
+                numerator, _, denominator = parts[2].partition("/")
+                value = float(numerator) / float(denominator or 1)
+                if value > 0:
+                    fps = round(value, 3)
+            width -= width % 2
+            height -= height % 2
+            if width > 0 and height > 0:
+                return width, height, fps
+    except Exception as exc:
+        print(f"[KAN-545] Could not probe video geometry for {path}: {exc}")
+    return default
+
+
+MERGE_ALLOWED_SOURCE_STATUSES = (
+    "video_completed",
+    "merging_audio",
+    "lipsync_failed",
+    "failed",
+)
+
+
+def _coerce_uuid(value):
+    if value is None:
+        return None
+    if isinstance(value, uuid.UUID):
+        return value
+    try:
+        return uuid.UUID(str(value))
+    except (ValueError, AttributeError, TypeError):
+        return None
+
+
+def build_merge_input_sources(scene_videos: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """One input_sources entry per scene clip (KAN-545)."""
+    sources = []
+    for scene in scene_videos or []:
+        if not isinstance(scene, dict):
+            continue
+        scene_number = normalize_scene_number(scene.get("scene_number"))
+        if scene_number is None:
+            scene_number = normalize_scene_number(scene.get("scene_id"))
+        sources.append(
+            {
+                "type": "scene_clip",
+                "scene_id": scene.get("scene_id"),
+                "scene_number": scene_number,
+                "shot_index": scene.get("shot_index"),
+                "video_url": scene.get("video_url"),
+            }
+        )
+    return sources
+
+
+async def create_merge_operation(session, video_gen, scene_videos: List[Dict[str, Any]]):
+    """Create a NEW MergeOperation for this run (retries never reuse old records)."""
+    merge_operation = MergeOperation(
+        user_id=video_gen.user_id,
+        video_generation_id=_coerce_uuid(video_gen.id),
+        merge_status="IN_PROGRESS",
+        progress=0.0,
+        input_sources=build_merge_input_sources(scene_videos),
+        quality_tier=_enum_value(video_gen.quality_tier),
+        merge_name=f"audio_video_merge_{video_gen.id}",
+    )
+    session.add(merge_operation)
+    await session.commit()
+    await session.refresh(merge_operation)
+    print(f"[KAN-545] MergeOperation {merge_operation.id} created (IN_PROGRESS)")
+    return merge_operation
+
+
+async def finish_merge_operation(
+    session,
+    merge_operation,
+    merge_status: str,
+    progress: float = 0.0,
+    error_message: Optional[str] = None,
+    output_file_url: Optional[str] = None,
+    clean_file_url: Optional[str] = None,
+    processing_stats: Optional[Dict[str, Any]] = None,
+):
+    """Update the run's MergeOperation status; failures here never mask the real error."""
+    if merge_operation is None:
+        return
+    try:
+        merge_operation.merge_status = merge_status
+        merge_operation.progress = progress
+        merge_operation.error_message = error_message
+        if output_file_url:
+            merge_operation.output_file_url = output_file_url
+        if clean_file_url:
+            # Internal only: paid-tier downloads read it from MergeOperation.
+            merge_operation.clean_file_url = clean_file_url
+        if processing_stats is not None:
+            merge_operation.processing_stats = processing_stats
+        session.add(merge_operation)
+        await session.commit()
+        await session.refresh(merge_operation)
+        print(f"[KAN-545] MergeOperation {merge_operation.id} -> {merge_status}")
+    except Exception as exc:
+        print(f"[KAN-545] Could not update MergeOperation {getattr(merge_operation, 'id', None)}: {exc}")
 
 
 async def async_merge_audio_video_for_generation(video_generation_id: str):
-    """Async implementation of audio/video merge"""
+    """Async implementation of audio/video merge (KAN-545: every speech line reaches the video)"""
+    merge_operation = None
+    video_gen = None
     async with async_session() as session:
         try:
             print(
                 f"[AUDIO VIDEO MERGE] Starting merge for video: {video_generation_id}"
             )
 
-            # Get video generation data
             statement = select(VideoGeneration).where(
-                VideoGeneration.id == video_generation_id
+                VideoGeneration.id == _coerce_uuid(video_generation_id)
             )
             result = await session.exec(statement)
             video_gen = result.first()
@@ -205,35 +605,43 @@ async def async_merge_audio_video_for_generation(video_generation_id: str):
             if not video_gen:
                 raise Exception(f"Video generation {video_generation_id} not found")
 
-            # Check if video generation is completed
-            if video_gen.generation_status != "video_completed":
-                raise Exception("Video generation must be completed before merging")
-
-            # Update status
-            video_gen.generation_status = "merging_audio"
-            session.add(video_gen)
-            await session.commit()
-            await session.refresh(video_gen)
+            current_status = str(_enum_value(video_gen.generation_status) or "")
+            if current_status not in MERGE_ALLOWED_SOURCE_STATUSES:
+                raise Exception(
+                    f"Video generation status '{current_status}' cannot be merged "
+                    f"(allowed: {', '.join(MERGE_ALLOWED_SOURCE_STATUSES)})"
+                )
 
             # Get all necessary data
             audio_files = video_gen.audio_files or {}
             video_data_obj = video_gen.video_data or {}
             scene_videos = video_data_obj.get("scene_videos", [])
-            # Filter out None and scenes without video_url
-            valid_scene_videos = [s for s in scene_videos if s and s.get("video_url")]
+            valid_scene_videos = [
+                s for s in scene_videos if s and s.get("video_url")
+            ]
             if not valid_scene_videos:
                 error_message = (
-                    "[MERGE] No valid scene videos found, aborting merge step"
+                    "[MERGE] No scene clips found, aborting merge step"
                 )
                 print(error_message)
-
-                video_gen.generation_status = "failed"
-                video_gen.error_message = error_message
-                session.add(video_gen)
-                await session.commit()
-
-                raise Exception(error_message)
+                # Not a speech problem: record the failed run, then fail normally.
+                merge_operation = await create_merge_operation(session, video_gen, [])
+                raise NotReadyForMergeError(error_message)
             scene_videos = valid_scene_videos
+
+            # A fresh MergeOperation per run; old FAILED records are never reused.
+            merge_operation = await create_merge_operation(session, video_gen, scene_videos)
+
+            # Pre-flight runs before ANY ffmpeg work.
+            speech = await collect_scene_speech(session, video_gen)
+            failures = preflight_check_scenes(scene_videos, speech)
+            if failures:
+                raise MissingSpeechError(failures)
+            print(
+                f"[KAN-545] Pre-flight passed: {sum(len(v) for v in speech.values())} lines across {len(speech)} scenes"
+            )
+
+            lipsync_warnings = collect_lipsync_warnings(video_gen, speech)
 
             # Fetch key scene shots for transitions
             key_scene_shots = {}
@@ -250,7 +658,6 @@ async def async_merge_audio_video_for_generation(video_generation_id: str):
             except Exception as e:
                 print(f"[KEY SHOTS] Could not fetch key scene shots: {str(e)}")
 
-            # Add key scene shots to scene videos
             for idx, scene in enumerate(scene_videos):
                 if scene is None:
                     print(f"[MERGE] Skipping None scene at index {idx}")
@@ -266,41 +673,53 @@ async def async_merge_audio_video_for_generation(video_generation_id: str):
 
             print(f"[AUDIO VIDEO MERGE] Processing:")
             print(f"- Scene videos: {len(scene_videos)}")
-            print(
-                f"- Audio files: {len(audio_files.get('narrator', [])) + len(audio_files.get('characters', []))}"
-            )
+            print(f"- Scripted speech lines: {sum(len(v) for v in speech.values())}")
             print(
                 f"- Key scene shots available: {len([s for s in scene_videos if s.get('key_scene_shot_url')])}"
             )
 
-            # Check if user requires watermark
+            # Update status only after pre-flight passed
+            video_gen.generation_status = "merging_audio"
+            video_gen.error_message = None
+            session.add(video_gen)
+            await session.commit()
+            await session.refresh(video_gen)
+
             has_watermark = await check_has_watermark(str(video_gen.user_id), session)
 
-            # Merge audio and video
             merge_result = await merge_audio_video_scenes(
-                video_generation_id, scene_videos, audio_files, watermark=has_watermark
+                video_generation_id,
+                scene_videos,
+                audio_files,
+                watermark=has_watermark,
+                speech=speech,
+                merge_run_id=str(merge_operation.id),
             )
 
             if not merge_result:
                 raise Exception("Failed to merge audio and video")
 
-            # Update video generation with final result
             final_video_url = merge_result.get("final_video_url")
+            if not final_video_url:
+                raise Exception("Merge did not return a final video URL")
+
             merge_statistics = merge_result.get("statistics", {})
             quality_versions = merge_result.get("quality_versions", [])
+            clean_video_url = merge_result.get("clean_video_url")
 
-            # Prepare download metadata
             download_metadata = prepare_download_metadata(
                 final_video_url, quality_versions, merge_statistics, video_generation_id
             )
 
-            clean_video_url = merge_result.get("clean_video_url")
-
             video_gen.video_url = final_video_url
             video_gen.generation_status = "completed"
+            video_gen.error_message = None
+            # merge_data is replaced only on success.
             video_gen.merge_data = {
                 "final_video_url": final_video_url,
-                "clean_video_url": clean_video_url,
+                # KAN-545: the unwatermarked master is internal only and lives on
+                # MergeOperation.clean_file_url; never expose it through merge_data.
+                "clean_video_url": None,
                 "merge_statistics": merge_statistics,
                 "processing_details": merge_result.get("processing_details", {}),
                 "quality_versions": quality_versions,
@@ -311,15 +730,31 @@ async def async_merge_audio_video_for_generation(video_generation_id: str):
                     "quality_optimization": True,
                     "web_optimized": True,
                 },
+                "lipsync_warnings": lipsync_warnings,
+                "merge_operation_id": str(merge_operation.id),
             }
 
             session.add(video_gen)
             await session.commit()
 
+            await finish_merge_operation(
+                session,
+                merge_operation,
+                "COMPLETED",
+                progress=100.0,
+                output_file_url=final_video_url,
+                clean_file_url=clean_video_url,
+                processing_stats={
+                    **merge_statistics,
+                    "scenes_merged": len(merge_result.get("processing_details", {}).get("merged_scenes", []) or []),
+                    "scripted_speech_lines": sum(len(v) for v in speech.values()),
+                    "lipsync_warnings": lipsync_warnings,
+                },
+            )
+
             success_message = f"Audio+Video merge completed! Final video ready"
             print(f"[AUDIO VIDEO MERGE SUCCESS] {success_message}")
 
-            # Log detailed information
             print(f"[MERGE STATISTICS]")
             print(f"- Final video URL: {final_video_url}")
             print(
@@ -330,61 +765,62 @@ async def async_merge_audio_video_for_generation(video_generation_id: str):
                 f"- Processing time: {merge_statistics.get('processing_time', 0):.1f} seconds"
             )
             print(
-                f"- Audio track mixing: {merge_statistics.get('audio_tracks_mixed', 0)} tracks"
-            )
-            print(
-                f"- Synchronization accuracy: {merge_statistics.get('sync_accuracy', 'N/A')}"
+                f"- Speech lines placed: {merge_statistics.get('audio_tracks_mixed', 0)}"
             )
 
-            # ✅ NEW: Trigger lip sync after merge completion
             print(f"[PIPELINE] Starting lip sync processing after merge completion")
-            # from app.tasks.lipsync_tasks import apply_lip_sync_to_generation
-            # apply_lip_sync_to_generation.delay(video_generation_id)
 
             return {
                 "status": "success",
                 "message": success_message + " - Starting lip sync processing...",
                 "final_video_url": final_video_url,
+                "merge_operation_id": str(merge_operation.id),
+                "lipsync_warnings": lipsync_warnings,
                 "statistics": merge_statistics,
                 "next_step": "lip_sync",
             }
 
         except Exception as e:
-            error_message = f"Audio/Video merge failed: {str(e)}"
+            is_missing_speech = isinstance(e, MissingSpeechError)
+            error_message = (
+                str(e) if is_missing_speech else f"Audio/Video merge failed: {str(e)}"
+            )
             print(f"[AUDIO VIDEO MERGE ERROR] {error_message}")
             import traceback
 
             traceback.print_exc()
-            # Update status to failed with detailed error
-            try:
-                # Re-fetch to ensure attached to session if needed, or just update
-                # Since we are in the same session, we can just update video_gen if it was fetched
-                # But if fetch failed, we can't update.
-                # Assuming video_gen is available if we got past fetch.
 
-                # If video_gen was not fetched (exception before), we can't update it easily without fetching.
-                # But let's try to fetch if not set.
-                if "video_gen" not in locals() or not video_gen:
+            try:
+                if video_gen is None:
                     statement = select(VideoGeneration).where(
-                        VideoGeneration.id == video_generation_id
+                        VideoGeneration.id == _coerce_uuid(video_generation_id)
                     )
                     result = await session.exec(statement)
                     video_gen = result.first()
 
                 if video_gen:
+                    # video_url and merge_data are deliberately left untouched.
                     video_gen.generation_status = "failed"
                     video_gen.error_message = error_message
-                    # merge_failed_at is not in the model? If it is, set it.
-                    # Assuming it's not in the standard model, but maybe in extra_data or similar.
-                    # The original code used a raw update with "merge_failed_at": "now()".
-                    # I'll skip merge_failed_at if not in model, or put it in error_message.
-
                     session.add(video_gen)
                     await session.commit()
             except Exception as db_err:
                 print(
                     f"[AUDIO VIDEO MERGE ERROR] Failed to update status in DB: {db_err}"
                 )
+
+            await finish_merge_operation(
+                session,
+                merge_operation,
+                "FAILED",
+                progress=0.0,
+                error_message=error_message,
+                processing_stats={"missing_speech": getattr(e, "failures", None)}
+                if is_missing_speech
+                else None,
+            )
+            if isinstance(e, NotReadyForMergeError):
+                raise
 
             return {"status": "failed", "message": error_message, "error": str(e)}
 
@@ -394,112 +830,370 @@ async def merge_audio_video_scenes(
     scene_videos: List[Dict[str, Any]],
     audio_files: Dict[str, Any],
     watermark: bool = False,
+    speech: Optional[Dict[int, List[dict]]] = None,
+    merge_run_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Merge audio and video for all scenes"""
+    """Merge every scene's speech onto its clip, then concatenate (KAN-545).
 
-    print(f"[SCENE MERGE] Starting scene-by-scene audio/video merge...")
+    One output video per scene (all shots of the scene joined first). A scene merge
+    failure raises — there is no fallback to the raw clip. Scenes without scripted
+    speech keep their clip with the clip audio dropped.
+    """
+    print(f"[SCENE MERGE] Starting scene-by-scene speech/video merge...")
 
-    try:
-        # Filter out None videos
-        valid_scene_videos = [
-            v for v in scene_videos if v is not None and v.get("video_url")
-        ]
-
-        if not valid_scene_videos:
-            raise Exception("No valid scene videos found for merging")
-
-        print(f"[SCENE MERGE] Processing {len(valid_scene_videos)} valid scenes")
-
-        # Prepare audio tracks
-        audio_preparation_result = await prepare_audio_tracks(
-            audio_files, valid_scene_videos
+    if speech is None:
+        raise Exception(
+            "speech map is required (collect_scene_speech) — refusing to merge without pre-flight"
         )
 
-        # Merge each scene with its audio
-        merged_scenes = []
-        for i, scene_video in enumerate(valid_scene_videos):
-            try:
+    grouped = group_scene_clips(scene_videos)
+    if not grouped:
+        raise Exception("No valid scene videos found for merging")
+
+    failures = preflight_check_scenes(scene_videos, speech)
+    if failures:
+        raise MissingSpeechError(failures)
+
+    run_id = merge_run_id or uuid.uuid4().hex
+    merged_scenes: List[Dict[str, Any]] = []
+    speech_lines_used = 0
+    # One common geometry for every scene so the final -c copy concat stays valid.
+    target_geometry: Optional[Tuple[int, int, float]] = None
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        for scene_number in sorted(grouped):
+            clips = grouped[scene_number]
+            scene_dir = os.path.join(temp_dir, f"scene_{scene_number}")
+            os.makedirs(scene_dir, exist_ok=True)
+
+            print(
+                f"[SCENE MERGE] scene_{scene_number}: {len(clips)} clip(s), "
+                f"{len(speech.get(scene_number) or [])} speech line(s)"
+            )
+
+            clip_paths = []
+            for index, clip in enumerate(clips):
+                local_path = os.path.join(scene_dir, f"clip_{index:03d}.mp4")
+                await download_file(clip["video_url"], local_path)
+                clip_paths.append(local_path)
+
+            if target_geometry is None:
+                # First scene defines the common codec/size/fps for the whole video.
+                target_geometry = probe_video_geometry(clip_paths[0])
+            joined_path = concat_scene_clips(clip_paths, scene_dir, target_geometry)
+
+            lines = speech.get(scene_number) or []
+            merged_path = os.path.join(scene_dir, "scene_merged.mp4")
+
+            if lines:
+                speech_path, speech_duration = await build_scene_speech_track(lines, scene_dir)
                 print(
-                    f"[SCENE MERGE] Processing scene {i+1}/{len(valid_scene_videos)}: {scene_video.get('scene_id')}"
+                    f"[SCENE MERGE] scene_{scene_number}: speech track {speech_duration:.2f}s"
                 )
-
-                scene_audio = find_audio_for_scene(
-                    scene_video.get("scene_id"),
-                    audio_preparation_result.get("scene_audio_tracks", {}),
+                await merge_scene_with_speech(
+                    joined_path, speech_path, merged_path, run_id, target=target_geometry
                 )
+                speech_lines_used += len(lines)
+            else:
+                # No scripted speech: keep the clip, clip audio already dropped.
+                print(f"[SCENE MERGE] scene_{scene_number}: no scripted speech, silent clip")
+                os.replace(joined_path, merged_path)
 
-                merged_scene = await merge_single_scene(
-                    scene_video, scene_audio, video_generation_id
-                )
+            scene_duration = probe_media_duration(merged_path)
+            if scene_duration <= 0:
+                raise Exception(f"scene_{scene_number}: merged scene has no measurable duration")
 
-                if merged_scene:
-                    merged_scenes.append(merged_scene)
-                    print(
-                        f"[SCENE MERGE] ✅ Scene {scene_video.get('scene_id')} merged successfully"
-                    )
-                else:
-                    print(
-                        f"[SCENE MERGE] ⚠️ Scene {scene_video.get('scene_id')} merge failed, using original video"
-                    )
-                    merged_scenes.append(
-                        {
-                            "scene_id": scene_video.get("scene_id"),
-                            "video_url": scene_video.get("video_url"),
-                            "duration": scene_video.get("duration", 3.0),
-                            "has_audio": False,
-                        }
-                    )
+            scene_id = clips[0].get("scene_id") or f"scene_{scene_number}"
+            remote_path = (
+                f"merged_videos/{video_generation_id}/"
+                f"{scene_id}_merged_{run_id[:8]}.mp4"
+            )
+            file_service = FileService()
+            merged_video_url = await file_service.upload_file(merged_path, remote_path)
+            if not merged_video_url:
+                raise Exception(f"scene_{scene_number}: failed to upload merged scene")
 
-            except Exception as e:
-                print(
-                    f"[SCENE MERGE] ❌ Scene {scene_video.get('scene_id')} failed: {str(e)}"
-                )
-                # Use original video as fallback
-                merged_scenes.append(
-                    {
-                        "scene_id": scene_video.get("scene_id"),
-                        "video_url": scene_video.get("video_url"),
-                        "duration": scene_video.get("duration", 3.0),
-                        "has_audio": False,
-                    }
-                )
+            merged_scenes.append(
+                {
+                    "scene_id": scene_id,
+                    "scene_number": scene_number,
+                    "video_url": merged_video_url,
+                    "duration": scene_duration,
+                    "has_audio": bool(lines),
+                    "speech_lines": len(lines),
+                    "shots": len(clips),
+                }
+            )
+            print(
+                f"[SCENE MERGE] ✅ scene_{scene_number} merged ({scene_duration:.2f}s) -> {remote_path}"
+            )
 
-        # Concatenate all merged scenes into final video
         print(
             f"[FINAL MERGE] Concatenating {len(merged_scenes)} scenes into final video"
         )
-        final_result = await concatenate_final_video(merged_scenes, video_generation_id, watermark=watermark)
-
-        # Calculate statistics
-        total_duration = sum([scene.get("duration", 0) for scene in merged_scenes])
-        audio_tracks_mixed = len(audio_files.get("narrator", [])) + len(
-            audio_files.get("characters", [])
+        final_result = await concatenate_final_video(
+            merged_scenes, video_generation_id, watermark=watermark
         )
 
-        statistics = {
-            "total_scenes_merged": len(merged_scenes),
-            "total_duration": total_duration,
-            "audio_tracks_mixed": audio_tracks_mixed,
-            "file_size_mb": final_result.get("file_size_mb", 0),
-            "processing_time": final_result.get("processing_time", 0),
-            "sync_accuracy": "95%",  # Placeholder - could be calculated
-            "scenes_with_audio": len([s for s in merged_scenes if s.get("has_audio")]),
-        }
+    total_duration = sum([scene.get("duration", 0) for scene in merged_scenes])
+    statistics = {
+        "total_scenes_merged": len(merged_scenes),
+        "total_duration": total_duration,
+        "audio_tracks_mixed": speech_lines_used,
+        "file_size_mb": final_result.get("file_size_mb", 0),
+        "processing_time": final_result.get("processing_time", 0),
+        "scenes_with_audio": len([s for s in merged_scenes if s.get("has_audio")]),
+        "silent_scenes": len([s for s in merged_scenes if not s.get("has_audio")]),
+    }
 
-        return {
-            "final_video_url": final_result.get("final_video_url"),
-            "statistics": statistics,
-            "processing_details": {
-                "merged_scenes": len(merged_scenes),
-                "audio_preparation": audio_preparation_result.get("summary"),
-                "concatenation_method": "ffmpeg",
+    return {
+        "final_video_url": final_result.get("final_video_url"),
+        "clean_video_url": final_result.get("clean_video_url"),
+        "statistics": statistics,
+        "processing_details": {
+            "merged_scenes": [
+                {
+                    "scene_id": scene["scene_id"],
+                    "scene_number": scene["scene_number"],
+                    "duration": round(scene["duration"], 3),
+                    "has_audio": scene["has_audio"],
+                    "speech_lines": scene["speech_lines"],
+                    "shots": scene["shots"],
+                    "video_url": scene["video_url"],
+                }
+                for scene in merged_scenes
+            ],
+            "audio_preparation": {
+                "speech_lines_used": speech_lines_used,
+                "scenes_with_scripted_speech": len([s for s in merged_scenes if s["speech_lines"]]),
+                "narrator_files": len((audio_files or {}).get("narrator", [])),
+                "character_files": len((audio_files or {}).get("characters", [])),
             },
-            "quality_versions": final_result.get("quality_versions", []),
-        }
+            "concatenation_method": "ffmpeg",
+        },
+        "quality_versions": final_result.get("quality_versions", []),
+        "transitions_added": final_result.get("transitions_added", 0),
+        "filters_applied": final_result.get("filters_applied", False),
+    }
 
-    except Exception as e:
-        print(f"[SCENE MERGE ERROR] {str(e)}")
-        raise e
+
+def _run_ffmpeg(cmd: List[str], label: str):
+    """Run ffmpeg, raising with stderr tail on failure."""
+    print(f"[KAN-545] {label}")
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        tail = (result.stderr or "")[-1500:]
+        raise Exception(f"{label} failed: {tail}")
+    return result
+
+
+async def build_scene_speech_track(lines: List[dict], temp_dir: str) -> Tuple[str, float]:
+    """Join a scene's speech lines sequentially (concat filter, never amix) into one WAV."""
+    ordered = [line for line in (lines or []) if line.get("audio_url")]
+    if not ordered:
+        raise Exception("No speech lines to build a track from")
+
+    local_paths: List[str] = []
+    for index, line in enumerate(ordered):
+        target = os.path.join(temp_dir, f"line_{index:03d}.audio")
+        await download_file(line["audio_url"], target)
+        local_paths.append(target)
+
+    output_path = os.path.join(temp_dir, "scene_speech.wav")
+
+    if len(local_paths) == 1:
+        cmd = ["ffmpeg", "-y", "-i", local_paths[0], "-ac", "1", "-ar", "44100", "-c:a", "pcm_s16le", output_path]
+        _run_ffmpeg(cmd, f"Normalizing 1 speech line to WAV")
+    else:
+        cmd = ["ffmpeg", "-y"]
+        for path in local_paths:
+            cmd.extend(["-i", path])
+        filters = []
+        labels = []
+        for index in range(len(local_paths)):
+            filters.append(f"[{index}:a]aformat=sample_rates=44100:channel_layouts=mono[a{index}]")
+            labels.append(f"[a{index}]")
+        filters.append(f"{''.join(labels)}concat=n={len(local_paths)}:v=0:a=1[out]")
+        cmd.extend(["-filter_complex", ";".join(filters), "-map", "[out]"])
+        cmd.extend(["-ac", "1", "-ar", "44100", "-c:a", "pcm_s16le", output_path])
+        _run_ffmpeg(cmd, f"Concatenating {len(local_paths)} speech lines")
+
+    duration = probe_media_duration(output_path)
+    if duration <= 0:
+        raise Exception(f"Could not measure speech track duration for {output_path}")
+    return output_path, duration
+
+
+def concat_scene_clips(
+    clip_paths: List[str], temp_dir: str, target: Optional[Tuple[int, int, float]] = None
+) -> str:
+    """Join a scene's clips in shot order, re-encoded to one codec/size/fps with audio dropped."""
+    if not clip_paths:
+        raise Exception("No clips to concatenate")
+
+    width, height, fps = target or probe_video_geometry(clip_paths[0])
+    output_path = os.path.join(temp_dir, "scene_clips_joined.mp4")
+
+    if len(clip_paths) == 1:
+        cmd = [
+            "ffmpeg", "-y", "-i", clip_paths[0],
+            "-vf", f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+                   f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps}",
+            "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+            "-pix_fmt", "yuv420p", output_path,
+        ]
+        _run_ffmpeg(cmd, "Normalizing single clip (audio dropped)")
+        return output_path
+
+    cmd = ["ffmpeg", "-y"]
+    for path in clip_paths:
+        cmd.extend(["-i", path])
+    filters = []
+    for index in range(len(clip_paths)):
+        filters.append(
+            f"[{index}:v]scale={width}:{height}:force_original_aspect_ratio=decrease,"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps}[v{index}]"
+        )
+    labels = "".join(f"[v{index}]" for index in range(len(clip_paths)))
+    filters.append(f"{labels}concat=n={len(clip_paths)}:v=1:a=0[out]")
+    cmd.extend(["-filter_complex", ";".join(filters), "-map", "[out]"])
+    cmd.extend(["-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", output_path])
+    _run_ffmpeg(cmd, f"Concatenating {len(clip_paths)} clips for one scene (audio dropped)")
+    return output_path
+
+
+def _speech_merge_command(
+    clip_path: str,
+    speech_path: str,
+    output_path: str,
+    total_duration: float,
+    hold_duration: float,
+    scale_filter: Optional[str],
+) -> List[str]:
+    cmd = ["ffmpeg", "-y", "-i", clip_path, "-i", speech_path]
+
+    video_filters = []
+    if scale_filter:
+        video_filters.append(scale_filter)
+    if hold_duration > 0:
+        video_filters.append(f"tpad=stop_mode=clone:stop_duration={hold_duration:.3f}")
+
+    audio_filter = f"[1:a]apad,atrim=0:{total_duration:.3f}[aout]"
+
+    if video_filters:
+        filter_complex = f"[0:v]{','.join(video_filters)}[vid];{audio_filter}"
+        cmd.extend(["-filter_complex", filter_complex, "-map", "[vid]", "-map", "[aout]"])
+        cmd.extend(["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"])
+    else:
+        cmd.extend(["-filter_complex", audio_filter, "-map", "0:v:0", "-map", "[aout]"])
+        cmd.extend(["-c:v", "copy"])
+
+    cmd.extend(["-c:a", "aac", "-b:a", "192k", "-t", f"{total_duration:.3f}", "-movflags", "+faststart", output_path])
+    return cmd
+
+
+def _extract_last_frame(clip_path: str, frame_path: str):
+    _run_ffmpeg(
+        ["ffmpeg", "-y", "-sseof", "-0.5", "-i", clip_path, "-frames:v", "1", "-q:v", "2", frame_path],
+        "Extracting last frame for hold",
+    )
+
+
+def _hold_last_frame_fallback(
+    clip_path: str,
+    output_path: str,
+    hold_duration: float,
+    geometry: Tuple[int, int, float],
+):
+    """Fallback when tpad is unavailable: loop the last frame and concat it to the clip."""
+    width, height, fps = geometry
+    temp_dir = os.path.dirname(output_path)
+    frame_path = os.path.join(temp_dir, "last_frame.jpg")
+    hold_path = os.path.join(temp_dir, "hold_segment.mp4")
+    joined_path = os.path.join(temp_dir, "clip_with_hold.mp4")
+
+    _extract_last_frame(clip_path, frame_path)
+    _run_ffmpeg(
+        [
+            "ffmpeg", "-y", "-loop", "1", "-i", frame_path, "-t", f"{hold_duration:.3f}",
+            "-vf", f"scale={width}:{height},setsar=1,fps={fps}",
+            "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", hold_path,
+        ],
+        "Building hold segment from last frame",
+    )
+    _run_ffmpeg(
+        [
+            "ffmpeg", "-y", "-i", clip_path, "-i", hold_path,
+            "-filter_complex",
+            f"[0:v]scale={width}:{height},setsar=1,fps={fps}[a];"
+            f"[1:v]scale={width}:{height},setsar=1,fps={fps}[b];[a][b]concat=n=2:v=1:a=0[out]",
+            "-map", "[out]", "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+            "-pix_fmt", "yuv420p", joined_path,
+        ],
+        "Concatenating last-frame hold onto clip",
+    )
+    os.replace(joined_path, output_path)
+
+
+async def merge_scene_with_speech(
+    clip_path: str,
+    speech_path: str,
+    out_path: str,
+    run_id: str,
+    target: Optional[Tuple[int, int, float]] = None,
+) -> str:
+    """Put the scene's full speech on a clip without keeping the clip's own audio.
+
+    D <= V: keep the clip length, pad speech with silence.
+    D > V: hold the last frame for (D - V) so nothing is truncated.
+    """
+    video_duration = probe_media_duration(clip_path)
+    speech_duration = probe_media_duration(speech_path)
+    if video_duration <= 0:
+        raise Exception(f"Could not measure clip duration: {clip_path}")
+    if speech_duration <= 0:
+        raise Exception(f"Could not measure speech duration: {speech_path}")
+
+    geometry = probe_video_geometry(clip_path)
+    scale_filter = None
+    if target:
+        target_w, target_h, target_fps = target
+        if (target_w, target_h) != (geometry[0], geometry[1]):
+            scale_filter = (
+                f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,"
+                f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={target_fps}"
+            )
+
+    hold_duration = max(0.0, speech_duration - video_duration)
+    total_duration = max(video_duration, speech_duration)
+
+    print(
+        f"[KAN-545] scene merge run={run_id[:8]} V={video_duration:.3f}s D={speech_duration:.3f}s hold={hold_duration:.3f}s"
+    )
+
+    if hold_duration > 0:
+        cmd = _speech_merge_command(
+            clip_path, speech_path, out_path, total_duration, hold_duration, scale_filter
+        )
+        try:
+            _run_ffmpeg(cmd, "Merging scene with last-frame hold (tpad)")
+        except Exception as exc:
+            print(f"[KAN-545] tpad path failed, using frame-concat fallback: {exc}")
+            extended_path = os.path.join(os.path.dirname(out_path), "clip_extended.mp4")
+            _hold_last_frame_fallback(clip_path, extended_path, hold_duration, geometry)
+            cmd = _speech_merge_command(
+                extended_path, speech_path, out_path, total_duration, 0.0, scale_filter
+            )
+            _run_ffmpeg(cmd, "Merging scene with last-frame-hold fallback")
+    else:
+        cmd = _speech_merge_command(
+            clip_path, speech_path, out_path, total_duration, 0.0, scale_filter
+        )
+        _run_ffmpeg(cmd, "Merging scene with speech (clip length kept)")
+
+    if not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
+        raise Exception(f"Scene merge produced no output: {out_path}")
+    return out_path
 
 
 async def prepare_audio_tracks(
@@ -603,114 +1297,6 @@ def find_audio_for_scene(
     return scene_audio_tracks.get(
         scene_id, {"narrator": [], "characters": [], "sound_effects": []}
     )
-
-
-async def merge_single_scene(
-    scene_video: Dict[str, Any], scene_audio: Dict[str, Any], video_generation_id: str
-) -> Optional[Dict[str, Any]]:
-    """Merge audio with a single scene video using FFmpeg"""
-
-    scene_id = scene_video.get("scene_id", "unknown")
-    video_url = scene_video.get("video_url")
-
-    if not video_url:
-        print(f"[SINGLE SCENE MERGE] No video URL for scene {scene_id}")
-        return None
-
-    # Check if scene has any audio
-    has_narrator = len(scene_audio.get("narrator", [])) > 0
-    has_characters = len(scene_audio.get("characters", [])) > 0
-    has_sound_effects = len(scene_audio.get("sound_effects", [])) > 0
-
-    if not (has_narrator or has_characters or has_sound_effects):
-        print(
-            f"[SINGLE SCENE MERGE] No audio for scene {scene_id}, using original video"
-        )
-        return {
-            "scene_id": scene_id,
-            "video_url": video_url,
-            "duration": scene_video.get("duration", 3.0),
-            "has_audio": False,
-        }
-
-    try:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            # Download video file
-            video_path = os.path.join(temp_dir, f"{scene_id}_video.mp4")
-            await download_file(video_url, video_path)
-
-            # Download and prepare audio files
-            audio_files_paths = []
-
-            # Download narrator audio
-            for i, narrator in enumerate(scene_audio.get("narrator", [])):
-                if narrator.get("audio_url"):
-                    audio_path = os.path.join(temp_dir, f"{scene_id}_narrator_{i}.mp3")
-                    await download_file(narrator["audio_url"], audio_path)
-                    audio_files_paths.append(audio_path)
-
-            # Download character audio
-            for i, character in enumerate(scene_audio.get("characters", [])):
-                if character.get("audio_url"):
-                    audio_path = os.path.join(temp_dir, f"{scene_id}_character_{i}.mp3")
-                    await download_file(character["audio_url"], audio_path)
-                    audio_files_paths.append(audio_path)
-
-            # Download sound effects
-            for i, effect in enumerate(scene_audio.get("sound_effects", [])):
-                if effect.get("audio_url"):
-                    audio_path = os.path.join(temp_dir, f"{scene_id}_effect_{i}.mp3")
-                    await download_file(effect["audio_url"], audio_path)
-                    audio_files_paths.append(audio_path)
-
-            if not audio_files_paths:
-                print(
-                    f"[SINGLE SCENE MERGE] No valid audio files downloaded for scene {scene_id}"
-                )
-                return {
-                    "scene_id": scene_id,
-                    "video_url": video_url,
-                    "duration": scene_video.get("duration", 3.0),
-                    "has_audio": False,
-                }
-
-            # Mix audio files if multiple
-            mixed_audio_path = os.path.join(temp_dir, f"{scene_id}_mixed_audio.mp3")
-
-            if len(audio_files_paths) == 1:
-                # Single audio file
-                mixed_audio_path = audio_files_paths[0]
-            else:
-                # Mix multiple audio files
-                await mix_audio_files(audio_files_paths, mixed_audio_path)
-
-            # Merge audio with video
-            output_path = os.path.join(temp_dir, f"{scene_id}_merged.mp4")
-            await merge_audio_with_video_ffmpeg(
-                video_path, mixed_audio_path, output_path
-            )
-
-            # Upload merged video
-            file_service = FileService()
-            merged_video_url = await file_service.upload_file(
-                output_path,
-                f"merged_videos/{video_generation_id}/{scene_id}_merged.mp4",
-            )
-
-            if not merged_video_url:
-                raise Exception("Failed to upload merged video")
-
-            return {
-                "scene_id": scene_id,
-                "video_url": merged_video_url,
-                "duration": scene_video.get("duration", 3.0),
-                "has_audio": True,
-                "audio_tracks_used": len(audio_files_paths),
-            }
-
-    except Exception as e:
-        print(f"[SINGLE SCENE MERGE ERROR] Scene {scene_id}: {str(e)}")
-        return None
 
 
 async def mix_audio_files(audio_paths: List[str], output_path: str):
@@ -1039,91 +1625,101 @@ async def concatenate_final_video(
 ) -> Dict[str, Any]:
     """Concatenate all merged scenes into final video with advanced editing features"""
 
-    if len(merged_scenes) == 1:
-        # Single scene, just return it
-        scene = merged_scenes[0]
-        return {
-            "final_video_url": scene.get("video_url"),
-            "file_size_mb": 0,  # Unknown
-            "processing_time": 0,
-            "quality_versions": [],
-        }
+    if not merged_scenes:
+        raise Exception("No scene videos to concatenate")
 
     try:
         with tempfile.TemporaryDirectory() as temp_dir:
-            # Download all scene videos and prepare for concatenation with transitions
-            scene_files = []
-            transition_files = []
-
-            for i, scene in enumerate(merged_scenes):
-                video_url = scene.get("video_url")
-                if video_url:
-                    video_path = os.path.join(temp_dir, f"scene_{i:03d}.mp4")
-                    await download_file(video_url, video_path)
-                    scene_files.append(video_path)
-
-                    # Generate transition to next scene if not the last
-                    if i < len(merged_scenes) - 1:
-                        next_scene = merged_scenes[i + 1]
-                        transition_path = await generate_scene_transition(
-                            scene, next_scene, temp_dir
-                        )
-                        if transition_path:
-                            transition_files.append(transition_path)
-
-            if not scene_files:
-                raise Exception("No scene videos to concatenate")
-
-            # Create sequence with transitions
-            sequence_files = []
-            for i, scene_file in enumerate(scene_files):
-                sequence_files.append(scene_file)
-                if i < len(transition_files):
-                    sequence_files.append(transition_files[i])
-
-            # Create FFmpeg concat file
-            concat_file = os.path.join(temp_dir, "scenes_with_transitions.txt")
-            with open(concat_file, "w") as f:
-                for seq_file in sequence_files:
-                    f.write(f"file '{seq_file}'\n")
-
-            # Concatenate with transitions
-            raw_concat_output = os.path.join(temp_dir, "raw_concat.mp4")
-            cmd_concat = [
-                "ffmpeg",
-                "-y",
-                "-f",
-                "concat",
-                "-safe",
-                "0",
-                "-i",
-                concat_file,
-                "-c",
-                "copy",  # Copy without re-encoding first
-                raw_concat_output,
-            ]
-
-            print(
-                f"[FINAL CONCAT] Concatenating {len(sequence_files)} segments (scenes + transitions)"
-            )
             import time
 
             start_time = time.time()
+            quality_versions: List[Dict[str, Any]] = []
+            transitions_added = 0
+            filters_applied = False
 
-            result = subprocess.run(cmd_concat, capture_output=True, text=True)
+            if len(merged_scenes) == 1:
+                # KAN-545: a single scene still goes through the clean/watermark upload
+                # path instead of returning the raw scene clip URL.
+                single_scene = merged_scenes[0]
+                single_url = single_scene.get("video_url")
+                if not single_url:
+                    raise Exception("Single scene has no video URL to finalize")
+                processing_input = os.path.join(temp_dir, "scene_000.mp4")
+                await download_file(single_url, processing_input)
+                print("[FINAL CONCAT] Single scene: finalizing one clip (watermark aware)")
+            else:
+                # Download all scene videos and prepare for concatenation with transitions
+                scene_files = []
+                transition_files = []
 
-            if result.returncode != 0:
-                raise Exception(f"FFmpeg concatenation failed: {result.stderr}")
+                for i, scene in enumerate(merged_scenes):
+                    video_url = scene.get("video_url")
+                    if video_url:
+                        video_path = os.path.join(temp_dir, f"scene_{i:03d}.mp4")
+                        await download_file(video_url, video_path)
+                        scene_files.append(video_path)
 
-            # Apply video filters
-            filtered_output = os.path.join(temp_dir, "filtered_video.mp4")
-            filters_applied = await apply_video_filters(
-                raw_concat_output, filtered_output
-            )
-            processing_input = filtered_output if filters_applied else raw_concat_output
+                        # Generate transition to next scene if not the last
+                        if i < len(merged_scenes) - 1:
+                            next_scene = merged_scenes[i + 1]
+                            transition_path = await generate_scene_transition(
+                                scene, next_scene, temp_dir
+                            )
+                            if transition_path:
+                                transition_files.append(transition_path)
+
+                if not scene_files:
+                    raise Exception("No scene videos to concatenate")
+
+                # Create sequence with transitions
+                sequence_files = []
+                for i, scene_file in enumerate(scene_files):
+                    sequence_files.append(scene_file)
+                    if i < len(transition_files):
+                        sequence_files.append(transition_files[i])
+
+                # Create FFmpeg concat file
+                concat_file = os.path.join(temp_dir, "scenes_with_transitions.txt")
+                with open(concat_file, "w") as f:
+                    for seq_file in sequence_files:
+                        f.write(f"file '{seq_file}'\n")
+
+                # Concatenate with transitions
+                raw_concat_output = os.path.join(temp_dir, "raw_concat.mp4")
+                cmd_concat = [
+                    "ffmpeg",
+                    "-y",
+                    "-f",
+                    "concat",
+                    "-safe",
+                    "0",
+                    "-i",
+                    concat_file,
+                    "-c",
+                    "copy",  # Copy without re-encoding first
+                    raw_concat_output,
+                ]
+
+                print(
+                    f"[FINAL CONCAT] Concatenating {len(sequence_files)} segments (scenes + transitions)"
+                )
+
+                result = subprocess.run(cmd_concat, capture_output=True, text=True)
+
+                if result.returncode != 0:
+                    raise Exception(f"FFmpeg concatenation failed: {result.stderr}")
+
+                # Apply video filters
+                filtered_output = os.path.join(temp_dir, "filtered_video.mp4")
+                filters_applied = await apply_video_filters(
+                    raw_concat_output, filtered_output
+                )
+                processing_input = (
+                    filtered_output if filters_applied else raw_concat_output
+                )
+                transitions_added = len(transition_files)
 
             # Generate multiple quality versions
-            quality_versions = []
             quality_presets = [
                 MergeQualityTier.WEB,
                 MergeQualityTier.HIGH,
@@ -1146,70 +1742,98 @@ async def concatenate_final_video(
                         }
                     )
 
-            # Use web quality as main final video
-            final_output = os.path.join(
+            # Use web quality as main final video, falling back to the processing input
+            web_output = os.path.join(
                 temp_dir, f"final_video_{MergeQualityTier.WEB.value}.mp4"
             )
-
-            # Always upload the clean (unwatermarked) version first
-            file_service = FileService()
-            clean_output = final_output
-            clean_video_url = await file_service.upload_file(
-                clean_output, f"final_videos/{video_generation_id}/final_video_clean.mp4"
-            )
-
-            # Apply watermark — always on by default for all tiers
-            if watermark:
-                watermarked_output = os.path.join(temp_dir, "final_video_watermarked.mp4")
-                if apply_watermark_sync(final_output, watermarked_output):
-                    final_output = watermarked_output
-                    print("[FINAL CONCAT] Watermark applied to final video")
-                else:
-                    raise Exception("Embedded watermark application failed for final video")
+            final_output = web_output if os.path.exists(web_output) else processing_input
 
             processing_time = time.time() - start_time
 
-            # Get file size
-            file_size_bytes = os.path.getsize(final_output)
-            file_size_mb = file_size_bytes / (1024 * 1024)
-
-            # Upload watermarked version as the primary final video
-            final_video_url = await file_service.upload_file(
-                final_output, f"final_videos/{video_generation_id}/final_video.mp4"
+            # KAN-545: clean upload + watermark + final upload live in finalize_final_video
+            finalized = await finalize_final_video(
+                final_output=final_output,
+                video_generation_id=video_generation_id,
+                temp_dir=temp_dir,
+                quality_versions=quality_versions,
+                watermark=watermark,
+                processing_time=processing_time,
+                transitions_added=transitions_added,
+                filters_applied=filters_applied,
             )
-
-            if not final_video_url:
-                raise Exception("Failed to upload final video")
-
-            # Upload quality versions
-            for version in quality_versions:
-                quality_file = os.path.join(
-                    temp_dir, f"final_video_{version['quality']}.mp4"
-                )
-                if os.path.exists(quality_file):
-                    version_url = await file_service.upload_file(
-                        quality_file,
-                        f"final_videos/{video_generation_id}/final_video_{version['quality']}.mp4",
-                    )
-                    version["url"] = version_url
-
-            print(
-                f"[FINAL CONCAT] ✅ Final video created: {file_size_mb:.1f}MB in {processing_time:.1f}s with {len(quality_versions)} quality versions"
-            )
-
-            return {
-                "final_video_url": final_video_url,
-                "clean_video_url": clean_video_url,
-                "file_size_mb": file_size_mb,
-                "processing_time": processing_time,
-                "quality_versions": quality_versions,
-                "transitions_added": len(transition_files),
-                "filters_applied": filters_applied,
-            }
+            finalized["quality_versions"] = quality_versions
+            return finalized
 
     except Exception as e:
         print(f"[FINAL CONCAT ERROR] {str(e)}")
         raise e
+
+
+async def finalize_final_video(
+    final_output: str,
+    video_generation_id: str,
+    temp_dir: str,
+    quality_versions: Optional[List[Dict[str, Any]]] = None,
+    watermark: bool = False,
+    processing_time: float = 0.0,
+    transitions_added: int = 0,
+    filters_applied: bool = False,
+) -> Dict[str, Any]:
+    """Upload the clean file, apply the watermark when required, upload the final video (KAN-545).
+
+    Used by both the multi-scene and the single-scene path so a one-clip result is
+    watermarked too and never leaks the raw scene clip as the final URL.
+    """
+    quality_versions = quality_versions or []
+    file_service = FileService()
+
+    if not os.path.exists(final_output):
+        raise Exception(f"Final video file does not exist: {final_output}")
+
+    # Clean (unwatermarked) master: internal only, exposed through MergeOperation.clean_file_url
+    clean_video_url = await file_service.upload_file(
+        final_output, f"final_videos/{video_generation_id}/final_video_clean.mp4"
+    )
+
+    # Apply watermark — always on by default for all tiers
+    if watermark:
+        watermarked_output = os.path.join(temp_dir, "final_video_watermarked.mp4")
+        if apply_watermark_sync(final_output, watermarked_output):
+            final_output = watermarked_output
+            print("[FINAL CONCAT] Watermark applied to final video")
+        else:
+            raise Exception("Embedded watermark application failed for final video")
+
+    file_size_mb = os.path.getsize(final_output) / (1024 * 1024)
+
+    final_video_url = await file_service.upload_file(
+        final_output, f"final_videos/{video_generation_id}/final_video.mp4"
+    )
+    if not final_video_url:
+        raise Exception("Failed to upload final video")
+
+    for version in quality_versions:
+        quality_file = os.path.join(temp_dir, f"final_video_{version['quality']}.mp4")
+        if os.path.exists(quality_file):
+            version_url = await file_service.upload_file(
+                quality_file,
+                f"final_videos/{video_generation_id}/final_video_{version['quality']}.mp4",
+            )
+            version["url"] = version_url
+
+    print(
+        f"[FINAL CONCAT] ✅ Final video created: {file_size_mb:.1f}MB in {processing_time:.1f}s with {len(quality_versions)} quality versions"
+    )
+
+    return {
+        "final_video_url": final_video_url,
+        "clean_video_url": clean_video_url,
+        "file_size_mb": file_size_mb,
+        "processing_time": processing_time,
+        "quality_versions": quality_versions,
+        "transitions_added": transitions_added,
+        "filters_applied": filters_applied,
+    }
 
 
 def prepare_download_metadata(
