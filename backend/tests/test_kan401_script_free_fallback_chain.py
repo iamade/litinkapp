@@ -67,7 +67,6 @@ def test_script_free_chain_exposes_current_kan401_provider_ladder():
         "openai/gpt-5-mini",
         "anthropic/claude-haiku-4-5-20251001",
         "zai/glm-5.1",
-        "minimax/MiniMax-M2",
     ]
 
 
