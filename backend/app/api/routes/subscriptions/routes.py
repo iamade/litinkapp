@@ -1,8 +1,10 @@
 from fastapi import APIRouter, Depends, HTTPException, Request
 from typing import List
+from sqlmodel import SQLModel, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 from datetime import datetime
 import json
+import logging
 import uuid
 
 from app.subscriptions.schemas import (
@@ -18,6 +20,7 @@ from app.subscriptions.schemas import (
 )
 from app.core.database import get_session
 from app.core.auth import get_current_active_user
+from app.subscriptions.models import UserSubscription
 from app.api.services.subscription import SubscriptionManager, SubscriptionTier
 from app.core.services.stripe import stripe_service
 from app.core.config import settings
@@ -25,6 +28,8 @@ from app.credits.service import CreditService
 from app.auth.models import User
 
 router = APIRouter()
+
+logger = logging.getLogger(__name__)
 
 
 @router.get("/current", response_model=UserSubscription)
@@ -258,6 +263,72 @@ async def get_watermark_status(
         "has_watermark": True,  # Always true — watermark is on by default for all tiers
         "can_remove_watermark": tier_limits.get("can_remove_watermark", False),
         "tier": tier.value,
+    }
+
+
+class WatermarkToggleRequest(SQLModel):
+    """KAN-140: the download-dialog watermark choice for paid tiers."""
+
+    remove_watermark: bool
+
+
+@router.post("/watermark-toggle")
+async def set_watermark_toggle(
+    payload: WatermarkToggleRequest,
+    session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_active_user),
+):
+    """Turn the burnt-in watermark off (or back on) for this user's downloads.
+
+    Watermark is ON by default on every tier. Only tiers with
+    can_remove_watermark (Basic and above) may switch it off; Free gets 403.
+    Each request re-checks the tier, so a downgrade takes the ability away
+    immediately instead of trusting a stored flag.
+    """
+    manager = SubscriptionManager(session)
+    tier = await manager.get_user_tier(current_user.id)
+    tier_limits = manager.TIER_LIMITS.get(
+        tier, manager.TIER_LIMITS[SubscriptionTier.FREE]
+    )
+    can_remove = bool(tier_limits.get("can_remove_watermark", False))
+
+    if payload.remove_watermark and not can_remove:
+        raise HTTPException(
+            status_code=403,
+            detail="Your plan keeps the watermark on downloads. Upgrade to remove it.",
+        )
+
+    stmt = select(UserSubscription).where(UserSubscription.user_id == current_user.id)
+    result = await session.exec(stmt)
+    subscription = result.first()
+
+    if not subscription:
+        # No subscription row (free user): the policy value is ON and there is
+        # nothing to persist; the refusal above already handled removal.
+        return {
+            "has_watermark": True,
+            "can_remove_watermark": can_remove,
+            "tier": tier.value,
+            "persisted": False,
+        }
+
+    subscription.has_watermark = not payload.remove_watermark
+    session.add(subscription)
+    await session.commit()
+    await session.refresh(subscription)
+
+    logger.info(
+        "[KAN-140] Watermark toggle for user %s: has_watermark=%s (tier %s)",
+        current_user.id,
+        subscription.has_watermark,
+        tier.value,
+    )
+
+    return {
+        "has_watermark": subscription.has_watermark,
+        "can_remove_watermark": can_remove,
+        "tier": tier.value,
+        "persisted": True,
     }
 
 
