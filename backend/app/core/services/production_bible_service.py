@@ -389,12 +389,20 @@ class DialogueManifestService:
     """
 
     @staticmethod
-    def _compute_content_hash(scene_id: str, speaker: str, manifest_text: str) -> str:
-        """Compute a SHA-256 content hash for immutability verification."""
-        payload = json.dumps(
-            {"scene_id": scene_id, "speaker": speaker, "text": manifest_text},
-            sort_keys=True,
-        )
+    def _compute_content_hash(
+        scene_id: str,
+        speaker: str,
+        manifest_text: str,
+        project_id: Optional[uuid.UUID] = None,
+    ) -> str:
+        """Compute a SHA-256 content hash for immutability verification.
+
+        Without project_id this returns the legacy (pre-KAN-542) hash.
+        """
+        fields = {"scene_id": scene_id, "speaker": speaker, "text": manifest_text}
+        if project_id is not None:
+            fields["project_id"] = str(project_id)
+        payload = json.dumps(fields, sort_keys=True)
         return hashlib.sha256(payload.encode()).hexdigest()
 
     async def create_manifest(
@@ -415,18 +423,23 @@ class DialogueManifestService:
         """Create a new dialogue manifest entry.
 
         The content_hash ensures uniqueness — identical text+speaker+scene_id
-        will produce the same hash, preventing duplicates.
+        in the same project will produce the same hash, preventing duplicates.
         """
-        content_hash = self._compute_content_hash(scene_id, speaker, manifest_text)
+        content_hash = self._compute_content_hash(
+            scene_id, speaker, manifest_text, project_id
+        )
+        legacy_hash = self._compute_content_hash(scene_id, speaker, manifest_text)
 
-        # Check for existing entry with same hash
+        # Only this project's rows may match; older rows carry the legacy hash
         existing = await session.exec(
             select(DialogueManifest).where(
-                DialogueManifest.content_hash == content_hash
+                DialogueManifest.project_id == project_id,
+                DialogueManifest.content_hash.in_([content_hash, legacy_hash]),
             )
         )
-        if existing.first() is not None:
-            return existing.first()
+        existing_manifest = existing.first()
+        if existing_manifest is not None:
+            return existing_manifest
 
         manifest = DialogueManifest(
             project_id=project_id,

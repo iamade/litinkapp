@@ -25,6 +25,13 @@ from app.core.services.production_bible_service import (
 )
 from app.auth.models import User
 
+from .ownership import (
+    require_audio_for_manifest,
+    require_generation_in_project,
+    require_manifest,
+    require_project,
+)
+
 router = APIRouter(prefix="/production-bible", tags=["production-bible"])
 
 
@@ -137,6 +144,7 @@ async def create_production_bible(
     current_user: User = Depends(get_current_active_user),
 ):
     """Create a new production bible (version 1) for a project."""
+    await require_project(session, body.project_id, current_user)
     try:
         bible = await production_bible_service.create_bible(
             session=session,
@@ -165,6 +173,7 @@ async def get_production_bible(
     current_user: User = Depends(get_current_active_user),
 ):
     """Get the active (or specific version) production bible for a project."""
+    await require_project(session, project_id, current_user)
     try:
         if version is not None:
             bible = await production_bible_service.get_bible_by_version(
@@ -190,6 +199,7 @@ async def update_production_bible(
     current_user: User = Depends(get_current_active_user),
 ):
     """Update the production bible (creates a new version)."""
+    await require_project(session, project_id, current_user)
     try:
         bible = await production_bible_service.update_bible(
             session=session,
@@ -217,6 +227,7 @@ async def list_bible_versions(
     current_user: User = Depends(get_current_active_user),
 ):
     """List all versions of the production bible for a project."""
+    await require_project(session, project_id, current_user)
     try:
         versions = await production_bible_service.list_bible_versions(session, project_id)
         return {
@@ -237,6 +248,7 @@ async def cast_voice(
     current_user: User = Depends(get_current_active_user),
 ):
     """Cast a voice for a character in a project (deterministic, stable across reruns)."""
+    await require_project(session, body.project_id, current_user)
     try:
         casting = await voice_casting_service.cast_voice(
             session=session,
@@ -260,6 +272,7 @@ async def bulk_cast_voices(
     current_user: User = Depends(get_current_active_user),
 ):
     """Cast voices for multiple characters at once."""
+    await require_project(session, body.project_id, current_user)
     try:
         castings = await voice_casting_service.bulk_cast(
             session=session,
@@ -284,6 +297,7 @@ async def list_voice_castings(
     current_user: User = Depends(get_current_active_user),
 ):
     """List voice castings for a project, optionally filtered by character."""
+    await require_project(session, project_id, current_user)
     try:
         if character_name:
             casting = await voice_casting_service.get_casting(
@@ -312,6 +326,7 @@ async def update_voice_casting(
     current_user: User = Depends(get_current_active_user),
 ):
     """Update a voice casting (refuses if locked)."""
+    await require_project(session, project_id, current_user)
     try:
         casting = await voice_casting_service.update_casting(
             session=session,
@@ -344,6 +359,11 @@ async def create_dialogue_manifest(
     current_user: User = Depends(get_current_active_user),
 ):
     """Create a new dialogue manifest entry (immutable once finalized)."""
+    project = await require_project(session, body.project_id, current_user)
+    if body.video_generation_id is not None:
+        await require_generation_in_project(
+            session, body.video_generation_id, project, current_user
+        )
     try:
         manifest = await dialogue_manifest_service.create_manifest(
             session=session,
@@ -373,6 +393,11 @@ async def list_dialogue_manifests(
     current_user: User = Depends(get_current_active_user),
 ):
     """List dialogue manifests for a project."""
+    project = await require_project(session, project_id, current_user)
+    if video_generation_id is not None:
+        await require_generation_in_project(
+            session, video_generation_id, project, current_user
+        )
     try:
         manifests = await dialogue_manifest_service.list_manifests(
             session=session,
@@ -396,6 +421,9 @@ async def get_dialogue_manifest(
     current_user: User = Depends(get_current_active_user),
 ):
     """Get a specific dialogue manifest by ID."""
+    await require_manifest(
+        session, manifest_id, current_user, project_id=project_id
+    )
     try:
         manifest = await dialogue_manifest_service.get_manifest(session, manifest_id)
         if manifest is None:
@@ -414,6 +442,11 @@ async def link_audio_to_manifest(
     current_user: User = Depends(get_current_active_user),
 ):
     """Link generated audio to a dialogue manifest entry."""
+    owned_manifest = await require_manifest(session, body.manifest_id, current_user)
+    if body.audio_generation_id is not None:
+        await require_audio_for_manifest(
+            session, body.audio_generation_id, owned_manifest, current_user
+        )
     try:
         manifest = await dialogue_manifest_service.link_audio(
             session=session,
@@ -440,6 +473,7 @@ async def link_subtitle_to_manifest(
     current_user: User = Depends(get_current_active_user),
 ):
     """Link generated subtitles to a dialogue manifest entry."""
+    await require_manifest(session, body.manifest_id, current_user)
     try:
         manifest = await dialogue_manifest_service.link_subtitle(
             session=session,
@@ -465,6 +499,7 @@ async def link_lipsync_to_manifest(
     current_user: User = Depends(get_current_active_user),
 ):
     """Link lip-sync output to a dialogue manifest entry."""
+    await require_manifest(session, body.manifest_id, current_user)
     try:
         manifest = await dialogue_manifest_service.link_lip_sync(
             session=session,
@@ -490,6 +525,7 @@ async def link_merge_to_manifest(
     current_user: User = Depends(get_current_active_user),
 ):
     """Link final merge output to a dialogue manifest entry."""
+    await require_manifest(session, body.manifest_id, current_user)
     try:
         manifest = await dialogue_manifest_service.link_merge_output(
             session=session,
@@ -515,11 +551,14 @@ async def finalize_dialogue_manifest(
     current_user: User = Depends(get_current_active_user),
 ):
     """Finalize a dialogue manifest — makes it immutable."""
+    await require_manifest(session, manifest_id, current_user)
     try:
         manifest = await dialogue_manifest_service.finalize_manifest(session, manifest_id)
         if manifest is None:
             raise HTTPException(status_code=404, detail="Dialogue manifest not found")
         return {"status": "ok", "manifest": _manifest_to_dict(manifest)}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -531,6 +570,7 @@ async def preserve_scene_state(
     current_user: User = Depends(get_current_active_user),
 ):
     """Preserve scene state for previous-frame chaining across scenes/reruns."""
+    await require_project(session, body.project_id, current_user)
     try:
         manifest = await dialogue_manifest_service.preserve_scene_state(
             session=session,
@@ -559,6 +599,7 @@ async def get_previous_frame(
     current_user: User = Depends(get_current_active_user),
 ):
     """Get the previous frame state for a scene (for chaining)."""
+    await require_project(session, project_id, current_user)
     try:
         frame = await dialogue_manifest_service.get_previous_frame(
             session=session,
