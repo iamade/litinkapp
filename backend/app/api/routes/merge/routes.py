@@ -33,8 +33,11 @@ from app.core.services.storage import storage_service
 from app.api.services.subscription import SubscriptionManager
 import json
 import os
+import re
 import mimetypes
 import io
+import unicodedata
+from urllib.parse import quote
 
 router = APIRouter()
 
@@ -58,6 +61,27 @@ def get_current_user_log_id(current_user: Any) -> Optional[str]:
         return get_current_user_id(current_user)
     except HTTPException:
         return None
+
+
+def build_attachment_disposition(filename: str, fallback_stem: str) -> str:
+    """Content-Disposition with a quoted ASCII filename and an RFC 5987
+    filename*."""
+    def to_ascii(text: str) -> str:
+        text = unicodedata.normalize("NFKD", text)
+        text = text.encode("ascii", "ignore").decode("ascii")
+        # Drop control characters (CR/LF) and the quoted-string specials.
+        return re.sub(r'[^ -~]|["\\]', "_", text)
+
+    # Split first: stripping a fully non-Latin stem must not leave just ".mp4".
+    stem, extension = (to_ascii(part) for part in os.path.splitext(filename))
+    if not any(char.isalnum() for char in stem):
+        stem = fallback_stem
+    ascii_name = stem + extension
+    encoded_name = quote(filename, safe="", errors="replace")
+    return (
+        f"attachment; filename=\"{ascii_name}\"; "
+        f"filename*=UTF-8''{encoded_name}"
+    )
 
 
 def validate_ffmpeg_params(ffmpeg_params: dict) -> None:
@@ -395,19 +419,21 @@ async def download_merge_result(
                 detail="Output file URL not found for completed merge operation",
             )
 
-        # Extract storage path from URL
-        # URL format: /static/[path]
+        # Legacy static URLs need their prefix removed. Keep object keys and
+        # full storage URLs intact: storage.download strips the configured
+        # bucket URL prefix without discarding the object's directories.
         if output_file_url.startswith("/static/"):
-            storage_path = output_file_url[8:]  # Remove /static/
+            storage_path = output_file_url[8:]
         else:
-            # Fallback for old URLs or full URLs
-            storage_path = os.path.basename(output_file_url)
+            storage_path = output_file_url
 
         # Download file from Local Storage
         try:
             file_content = await storage_service.download(storage_path)
             if not file_content:
                 raise HTTPException(status_code=404, detail="File not found in storage")
+        except HTTPException:
+            raise
         except Exception as e:
             print(f"[MERGE DOWNLOAD] Error downloading from storage: {str(e)}")
             raise HTTPException(
@@ -433,7 +459,9 @@ async def download_merge_result(
             file_like,
             media_type=content_type,
             headers={
-                "Content-Disposition": f"attachment; filename={filename}",
+                "Content-Disposition": build_attachment_disposition(
+                    filename, f"merge_{merge_id}"
+                ),
                 "Content-Length": str(len(file_content)),
             },
         )
