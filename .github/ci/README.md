@@ -1,6 +1,6 @@
 # PR checks
 
-`frontend-pr.yml` and `backend-pr.yml` run on pull requests into `dev_branch`.
+`frontend-pr.yml` and `backend-pr.yml` run on pull requests into `main`, `dev_branch` and `staging`.
 The code already has lint, type and test failures, so `ci_gate.py` compares each
 check with `baselines/<check>.json` and fails only on new problems.
 
