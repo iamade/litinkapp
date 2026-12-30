@@ -2,7 +2,7 @@ name: Frontend PR checks
 
 on:
   pull_request:
-    branches: [dev_branch]
+    branches: [main, dev_branch, staging]
 
 permissions:
   contents: read
