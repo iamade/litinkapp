@@ -111,6 +111,9 @@ const TRAILER_CONFIG_DEFAULTS = {
   style: "cinematic",
 };
 
+const isTrailerType = (value?: string | null): value is string =>
+  TRAILER_CONTENT_TYPES.has(value ?? "");
+
 const buildTrailerConfig = (
   overrides?: ProjectConfig["trailerConfig"]
 ): NonNullable<ProjectConfig["trailerConfig"]> => ({
@@ -183,6 +186,9 @@ export function AIConsultationModal({
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const hasAnalyzed = useRef(false);
+  // KAN-543: the option the user clicked. selectedAction may only be the AI's
+  // recommendation; a ref so the in-flight chat reply sees the click.
+  const clickedActionRef = useRef<string | null>(null);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -374,7 +380,11 @@ export function AIConsultationModal({
         setProjectConfig({
           projectType: (data.project_config.project_type ||
             "entertainment") as "entertainment" | "training" | "marketing",
-          contentType: data.project_config.content_type || "single_script",
+          contentType:
+            data.project_config.content_type ||
+            (!clickedActionRef.current && isTrailerType(selectedAction)
+              ? selectedAction
+              : "single_script"),
           terminology: (data.project_config.terminology ||
             "Film") as "Film" | "Episode" | "Part" | "Module",
           universeName: data.project_config.universe_name,
@@ -398,7 +408,9 @@ export function AIConsultationModal({
   };
 
   const handleSkipAndCreate = () => {
-    if (onSkip) {
+    // KAN-543: onSkip creates a full production script, so a clicked trailer
+    // must go through the normal create path.
+    if (onSkip && !isTrailerType(clickedActionRef.current)) {
       onSkip();
       return;
     }
@@ -409,6 +421,7 @@ export function AIConsultationModal({
     if (action.disabled) return;
 
     setSelectedAction(action.id);
+    clickedActionRef.current = action.id;
 
     const configMap: Record<string, Partial<ProjectConfig>> = {
       cinematic_universe: {
@@ -448,25 +461,37 @@ export function AIConsultationModal({
   };
 
   const handleCreateProject = () => {
+    // KAN-543: a clicked trailer wins over the AI reply; a recommended one
+    // applies when the AI has not named a content type.
+    const clicked = clickedActionRef.current;
+    const contentType = isTrailerType(clicked)
+      ? clicked
+      : projectConfig.contentType || selectedAction;
+    const trailerType = isTrailerType(contentType) ? contentType : null;
+
     const conversationData = {
       conversation: messages.map((m) => ({ role: m.role, content: m.content })),
       agreements: {
         universe_name: projectConfig.universeName || analysis?.title,
         terminology: projectConfig.terminology || "Film",
-        content_type: projectConfig.contentType,
+        content_type: trailerType ?? projectConfig.contentType,
       },
     };
 
-    // KAN-147: forward trailer intent (outputType + trailerConfig) only when the
-    // consultation landed on a trailer content type; other flows unchanged.
-    const trailerIntentFields = TRAILER_CONTENT_TYPES.has(
-      projectConfig.contentType ?? ""
-    )
-      ? {
-          outputType: "trailer" as const,
-          trailerConfig: buildTrailerConfig(projectConfig.trailerConfig),
-        }
-      : {};
+    // KAN-147: forward trailer intent (outputType + trailerConfig) only for a
+    // trailer content type; other flows unchanged.
+    if (trailerType) {
+      onComplete({
+        projectType: "entertainment",
+        contentType: trailerType,
+        terminology: projectConfig.terminology || "Film",
+        universeName: projectConfig.universeName || analysis?.title,
+        consultationData: conversationData,
+        outputType: "trailer",
+        trailerConfig: buildTrailerConfig(projectConfig.trailerConfig),
+      });
+      return;
+    }
 
     if (!projectConfig.projectType || !projectConfig.contentType) {
       onComplete({
@@ -475,7 +500,6 @@ export function AIConsultationModal({
         terminology: "Film",
         universeName: analysis?.title,
         consultationData: conversationData,
-        ...trailerIntentFields,
       });
       return;
     }
@@ -486,7 +510,6 @@ export function AIConsultationModal({
       terminology: projectConfig.terminology || "Film",
       universeName: projectConfig.universeName || analysis?.title,
       consultationData: conversationData,
-      ...trailerIntentFields,
     });
   };
 
